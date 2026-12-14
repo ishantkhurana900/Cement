@@ -1,3 +1,6 @@
+https://claude.ai/chat/e3d1e9f7-c055-4fb8-a05c-e38ecadf0e31?artifact=37f423db-d34a-4fa4-8d98-72d3e60a2674
+
+
 # 🏭 Cement Plant Real-Time Dashboard - Complete Implementation Guide
 
 **100% FREE TIER SOLUTION** | **Monthly Cost: $0** | **5-Second Real-Time Updates**
