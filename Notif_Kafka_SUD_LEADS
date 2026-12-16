@@ -1,0 +1,921 @@
+### =====================================================================
+### Snowflake -> Kafka pipeline : Top SUD Leads nudge
+###
+### 1. Run SNOWFLAKE_QUERY (returns DST_ID, NOTIFICATION_MESSAGE, ...)
+### 2. One COMMUNICATION_REQUESTS event per distinct DST_ID
+###      userId  = DST_ID
+###      title   = "Your Top SUD Leads to Focus On"
+###      body.HL = NOTIFICATION_MESSAGE
+### 3. Log every attempted send to analytics_central.notification_push_logs
+###
+### Job parameters
+###   Required : --JOB_NAME --env --pg_password --kafka_password
+###   Optional : --include_real_users true|false   (default false)
+###              --pg_user  --kafka_user  --max_rows
+### appId reference:
+###   1:643643489614:ios:0cb7f39aa45459df7bb21f      --- ios
+###   1:643643489614:android:108cb77af37251867bb21f  --- android
+### =====================================================================
+
+import sys
+import json
+import uuid
+import urllib.parse
+import warnings
+from datetime import datetime
+import boto3
+from awsglue.utils import getResolvedOptions
+from pyspark.sql import SparkSession
+from pyspark.sql.types import (
+    StructType, StructField, StringType, IntegerType, LongType, TimestampType
+)
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
+from biu_module import biuutilities as bu
+
+warnings.filterwarnings("ignore")
+
+
+# =====================================================================
+# ARGUMENTS
+# =====================================================================
+REQUIRED_ARGS = ["JOB_NAME", "env"]
+OPTIONAL_ARGS = ["include_real_users", "pg_user", "kafka_user", "max_rows"]
+
+args = getResolvedOptions(
+    sys.argv,
+    REQUIRED_ARGS + [a for a in OPTIONAL_ARGS if f"--{a}" in sys.argv],
+)
+
+
+def arg(name, default=None):
+    val = args.get(name)
+    return val if val not in (None, "") else default
+
+
+def arg_bool(name, default=False):
+    val = arg(name)
+    return default if val is None else str(val).strip().lower() in ("true", "1", "yes", "y")
+
+
+# =====================================================================
+# NOTIFICATION CONFIG
+# =====================================================================
+NOTIFICATION_TITLE = "Your Top SUD Leads to Focus On"
+# ---------------- DEEPLINK ----------------
+# Option A (default): open Arya with this query auto-sent.
+#   -> /arya?query=<urlencoded ARYA_QUERY>&autosend=true
+ARYA_QUERY = "My Top SUD Leads"          # TODO: set the exact Arya query
+
+# Option B: send a fixed deeplink path instead (e.g. "/leads/sud").
+#   If set, it is used as-is and ARYA_QUERY is ignored.
+DEEPLINK_PATH = "/arya?query=My%20Top%20SUD%20Cases&autosend=true"
+USECASE_KEY = "sud_top_leads"            # goes into push-log subcategory
+
+APP_ID = "1:643643489614:ios:0cb7f39aa45459df7bb21f"
+APP_NAME = "ANALYTICS_CENTRAL_APP"
+SOURCE = "ANALYTICS_CENTRAL"
+TEMPLATE_NAME = "ANALYTICS_CENTRAL_NOTIFICATION"
+KAFKA_TOPIC = "COMMUNICATION_REQUESTS"
+
+
+# =====================================================================
+# SNOWFLAKE
+# =====================================================================
+SF_ENV = "prod"
+SF_ROLE_OR_WH = "PROD_BIU_WRITE_NS"
+QUERY_TAG = json.dumps({
+    "team": "BIU", "job": "sud_top_leads_nudge", "table": "sud_lead_decile",
+    "owner": "50019173", "source": "GLUE",
+})
+
+# TODO: paste the Snowflake query here.
+# Must return at least DST_ID and NOTIFICATION_MESSAGE (any case).
+SNOWFLAKE_QUERY = """
+
+
+WITH SUD_STATUS AS (
+    SELECT
+        "lead_id",
+        "Final_Status",
+        "customer_name",
+        "DST_ID",
+        "decision_date",
+        "sanctioned_amount"
+    FROM PCHFL_PROD.UNO_DS.SUD_BASE
+    WHERE "lead_id" IS NOT NULL
+      AND "DST_ID" IS NOT NULL
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY "lead_id"
+        ORDER BY "SNAPSHOT_DATE" DESC
+    ) = 1
+),
+
+ELIGIBLE_LEADS AS (
+    SELECT
+        S."DST_ID" AS DST_ID,
+        S."lead_id" AS LEAD_ID,
+        S."customer_name" AS CUSTOMER_NAME,
+
+        DATEDIFF(
+            'DAY',
+            S."decision_date"::DATE,
+            CURRENT_DATE()
+        ) AS DAYS_SINCE_SANCTION,
+
+        S."sanctioned_amount" AS SANCTIONED_AMOUNT,
+        S."Final_Status" AS FINAL_STATUS,
+        H.DECILE,
+
+        CASE
+            WHEN H.DECILE BETWEEN 1 AND 3
+                THEN 'READY_TO_CONVERT'
+            WHEN H.DECILE BETWEEN 4 AND 7
+                THEN 'FOLLOW_UP'
+            WHEN H.DECILE BETWEEN 8 AND 10
+                THEN 'NEEDS_ATTENTION'
+        END AS DECILE_BUCKET,
+
+        CASE
+            WHEN S."Final_Status" = 'Legal & Tech both are not Initiated'
+                THEN 'Please collect the required property documents from the customer and share them with CPA to initiate Legal & Technical verification.'
+
+            WHEN S."Final_Status" = 'Only Legal Initiated but no further movement'
+                THEN 'Please follow up with BLM/CPA to complete the Legal verification and report process.'
+
+            WHEN S."Final_Status" = 'Only Tech Initiated but no further movement'
+                THEN 'Please follow up with BTM/CPA to complete the Technical verification, report preparation and review.'
+
+            WHEN S."Final_Status" = 'Legal & Tech both Initiated but no further movement'
+                THEN 'Please follow up with CPA, BLM and BTM to complete the pending Legal and Technical verification and report submission.'
+
+            WHEN S."Final_Status" = 'Legal & Tech Soft copy of the Report Received'
+                THEN 'Please follow up with BLM/BTM to complete the report review, resolve any deviations and obtain Legal & Technical approval.'
+
+            WHEN S."Final_Status" = 'Legal Or Tech query pending'
+                THEN 'Please coordinate with BLM/BTM to resolve the pending Legal or Technical query so the case can move forward for approval.'
+
+            WHEN S."Final_Status" = 'Legal & Tech both approved cases'
+                THEN 'Please facilitate customer signatures and complete the Mandate & Signing stage, then move the case to Final Appraisal & LD generation.'
+
+            ELSE NULL
+        END AS NEXT_BEST_ACTION
+
+    FROM SUD_STATUS S
+
+    LEFT JOIN PCHFL_PROD.UNO_DS.HL_TAKEUP_MODEL_OUTPUT H
+        ON S."lead_id" = H.FIN_REFERENCE
+
+    WHERE S."decision_date" IS NOT NULL
+
+      -- Cases sanctioned within the last 7 days
+      AND DATEDIFF(
+            'DAY',
+            S."decision_date"::DATE,
+            CURRENT_DATE()
+          ) BETWEEN 0 AND 7
+
+      -- Only cases with a valid propensity decile
+      AND H.DECILE BETWEEN 1 AND 10
+
+      -- Exclude rejected cases
+      AND COALESCE(S."Final_Status", '') NOT IN (
+          'Sales Reject',
+          'Legal Reject',
+          'Tech Reject'
+      )
+),
+
+RANKED_LEADS AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (
+            PARTITION BY DST_ID
+            ORDER BY
+                SANCTIONED_AMOUNT DESC NULLS LAST,
+                DAYS_SINCE_SANCTION ASC,
+                LEAD_ID
+        ) AS LEAD_RANK
+    FROM ELIGIBLE_LEADS
+),
+
+TOP_5_LEADS AS (
+    SELECT *
+    FROM RANKED_LEADS
+    WHERE LEAD_RANK <= 5
+),
+
+DST_COUNTS AS (
+    SELECT
+        DST_ID,
+
+        COUNT(DISTINCT CASE
+            WHEN DECILE_BUCKET = 'READY_TO_CONVERT'
+            THEN LEAD_ID
+        END) AS D1_D3_COUNT,
+
+        COUNT(DISTINCT CASE
+            WHEN DECILE_BUCKET = 'FOLLOW_UP'
+            THEN LEAD_ID
+        END) AS D4_D7_COUNT,
+
+        COUNT(DISTINCT CASE
+            WHEN DECILE_BUCKET = 'NEEDS_ATTENTION'
+            THEN LEAD_ID
+        END) AS D8_D10_COUNT
+
+    FROM TOP_5_LEADS
+    GROUP BY DST_ID
+),
+
+DST_LEAD_DETAILS AS (
+    SELECT
+        DST_ID,
+
+        LISTAGG(
+            CASE
+                WHEN DECILE_BUCKET = 'READY_TO_CONVERT'
+                THEN
+                    '**Lead ID:** ' || LEAD_ID::STRING
+                    || ' | **Customer:** '
+                    || COALESCE(
+                        CUSTOMER_NAME,
+                        'Customer Name Not Available'
+                    )
+                    || ' | **Decile:** D'
+                    || DECILE::STRING
+                    || ' | **Days Since Sanction:** '
+                    || DAYS_SINCE_SANCTION::STRING
+                    || ' days'
+                    || ' | **Sanctioned Amount:** ₹'
+                    || COALESCE(
+                        TO_CHAR(
+                            SANCTIONED_AMOUNT,
+                            'FM999,99,99,99,999'
+                        ),
+                        'Not Available'
+                    )
+                    || CASE
+                        WHEN FINAL_STATUS IS NOT NULL
+                        THEN '\n**Status:** ' || FINAL_STATUS
+                        ELSE ''
+                    END
+                    || CASE
+                        WHEN NEXT_BEST_ACTION IS NOT NULL
+                        THEN '\n**Next Step:** ' || NEXT_BEST_ACTION
+                        ELSE ''
+                    END
+            END,
+            '\n\n'
+        ) WITHIN GROUP (
+            ORDER BY SANCTIONED_AMOUNT DESC NULLS LAST
+        ) AS READY_TO_CONVERT_LEADS,
+
+        LISTAGG(
+            CASE
+                WHEN DECILE_BUCKET = 'FOLLOW_UP'
+                THEN
+                    '**Lead ID:** ' || LEAD_ID::STRING
+                    || ' | **Customer:** '
+                    || COALESCE(
+                        CUSTOMER_NAME,
+                        'Customer Name Not Available'
+                    )
+                    || ' | **Decile:** D'
+                    || DECILE::STRING
+                    || ' | **Days Since Sanction:** '
+                    || DAYS_SINCE_SANCTION::STRING
+                    || ' days'
+                    || ' | **Sanctioned Amount:** ₹'
+                    || COALESCE(
+                        TO_CHAR(
+                            SANCTIONED_AMOUNT,
+                            'FM999,99,99,99,999'
+                        ),
+                        'Not Available'
+                    )
+                    || CASE
+                        WHEN FINAL_STATUS IS NOT NULL
+                        THEN '\n**Status:** ' || FINAL_STATUS
+                        ELSE ''
+                    END
+                    || CASE
+                        WHEN NEXT_BEST_ACTION IS NOT NULL
+                        THEN '\n**Next Step:** ' || NEXT_BEST_ACTION
+                        ELSE ''
+                    END
+            END,
+            '\n\n'
+        ) WITHIN GROUP (
+            ORDER BY SANCTIONED_AMOUNT DESC NULLS LAST
+        ) AS FOLLOW_UP_LEADS,
+
+        LISTAGG(
+            CASE
+                WHEN DECILE_BUCKET = 'NEEDS_ATTENTION'
+                THEN
+                    '**Lead ID:** ' || LEAD_ID::STRING
+                    || ' | **Customer:** '
+                    || COALESCE(
+                        CUSTOMER_NAME,
+                        'Customer Name Not Available'
+                    )
+                    || ' | **Decile:** D'
+                    || DECILE::STRING
+                    || ' | **Days Since Sanction:** '
+                    || DAYS_SINCE_SANCTION::STRING
+                    || ' days'
+                    || ' | **Sanctioned Amount:** ₹'
+                    || COALESCE(
+                        TO_CHAR(
+                            SANCTIONED_AMOUNT,
+                            'FM999,99,99,99,999'
+                        ),
+                        'Not Available'
+                    )
+                    || CASE
+                        WHEN FINAL_STATUS IS NOT NULL
+                        THEN '\n**Status:** ' || FINAL_STATUS
+                        ELSE ''
+                    END
+                    || CASE
+                        WHEN NEXT_BEST_ACTION IS NOT NULL
+                        THEN '\n**Next Step:** ' || NEXT_BEST_ACTION
+                        ELSE ''
+                    END
+            END,
+            '\n\n'
+        ) WITHIN GROUP (
+            ORDER BY SANCTIONED_AMOUNT DESC NULLS LAST
+        ) AS ATTENTION_LEADS
+
+    FROM TOP_5_LEADS
+    GROUP BY DST_ID
+),
+
+HR_MASTER AS (
+    SELECT
+        "Employee Code",
+        "Email"
+    FROM PCHFL_PROD.UNO_DS.ODS_HR_EMPLOYEE_MASTER
+)
+
+SELECT
+    C.DST_ID,
+    H."Email" AS EMAIL,
+
+    C.D1_D3_COUNT,
+    C.D4_D7_COUNT,
+    C.D8_D10_COUNT,
+
+    CASE
+        WHEN C.D1_D3_COUNT > 0
+        THEN
+            '🟢 **D1–D3 | Ready to Convert** — '
+            || C.D1_D3_COUNT
+            || ' lead'
+            || CASE
+                WHEN C.D1_D3_COUNT <> 1 THEN 's'
+                ELSE ''
+            END
+            || '\n\n'
+            || D.READY_TO_CONVERT_LEADS
+        ELSE ''
+    END
+
+    || CASE
+        WHEN C.D4_D7_COUNT > 0
+        THEN
+            CASE
+                WHEN C.D1_D3_COUNT > 0 THEN '\n\n'
+                ELSE ''
+            END
+            || '🟡 **D4–D7 | Follow-up Priority** — '
+            || C.D4_D7_COUNT
+            || ' lead'
+            || CASE
+                WHEN C.D4_D7_COUNT <> 1 THEN 's'
+                ELSE ''
+            END
+            || '\n\n'
+            || D.FOLLOW_UP_LEADS
+        ELSE ''
+    END
+
+    || CASE
+        WHEN C.D8_D10_COUNT > 0
+        THEN
+            CASE
+                WHEN C.D1_D3_COUNT > 0
+                  OR C.D4_D7_COUNT > 0
+                THEN '\n\n'
+                ELSE ''
+            END
+            || '🔴 **D8–D10 | Needs Attention** — '
+            || C.D8_D10_COUNT
+            || ' lead'
+            || CASE
+                WHEN C.D8_D10_COUNT <> 1 THEN 's'
+                ELSE ''
+            END
+            || '\n\n'
+            || D.ATTENTION_LEADS
+        ELSE ''
+    END AS "LEAD_DECILE_MAPPING - CHATBOT RESPONSE",
+
+    -- Suppress notification when the total lead count is zero
+    CASE
+        WHEN (
+            C.D1_D3_COUNT
+            + C.D4_D7_COUNT
+            + C.D8_D10_COUNT
+        ) > 0
+        THEN
+            'You have '
+            || (
+                C.D1_D3_COUNT
+                + C.D4_D7_COUNT
+                + C.D8_D10_COUNT
+            )
+            || ' high-value leads to focus on. '
+
+            || CASE
+                WHEN C.D1_D3_COUNT > 0
+                THEN C.D1_D3_COUNT || ' are ready to move forward. '
+                ELSE ''
+            END
+
+            || CASE
+                WHEN C.D4_D7_COUNT > 0
+                THEN C.D4_D7_COUNT || ' are ready for a follow-up. '
+                ELSE ''
+            END
+
+            || CASE
+                WHEN C.D8_D10_COUNT > 0
+                THEN C.D8_D10_COUNT || ' could benefit from some extra attention. '
+                ELSE ''
+            END
+
+            || 'Make every opportunity count!'
+        ELSE NULL
+    END AS NOTIFICATION_MESSAGE
+
+FROM DST_COUNTS C
+
+LEFT JOIN DST_LEAD_DETAILS D
+    ON C.DST_ID = D.DST_ID
+
+LEFT JOIN HR_MASTER H
+    ON C.DST_ID = H."Employee Code";
+ 
+ 
+"""
+
+ID_COL = "DST_ID"
+MSG_COL = "NOTIFICATION_MESSAGE"
+
+
+# =====================================================================
+# RECIPIENTS
+# =====================================================================
+INCLUDE_REAL_USERS = arg_bool("include_real_users", True)
+# Test users: ALWAYS notified. Add as many codes as you want here.
+TEST_USER_EMPLOYEE_CODES = [
+"70048814",
+"50000131",
+"80012062",
+"80153728",
+"50011184",
+"50002345",
+"50011497",
+"80154150",
+"80009782",
+"80160155",
+"80159445",
+"80153716",
+"80025020",
+"50001152",
+"80155584",
+"80024198",
+"50018863",
+"80155767",
+"80157752"
+]
+TEST_USER_EMPLOYEE_CODES = [str(c).strip() for c in TEST_USER_EMPLOYEE_CODES if str(c).strip()]
+MAX_ROWS = int(arg("max_rows", 6000))
+FLUSH_EVERY = 500
+
+# Used only if a test user is not in the Snowflake output AND the output is empty
+FALLBACK_TEST_MESSAGE = "You have high-value leads to focus on today. Tap to open in Arya."
+
+
+# =====================================================================
+# CONNECTIONS  (secrets come ONLY from job parameters)
+# =====================================================================
+POSTGRES_SECRET_ARN = "arn:aws:secretsmanager:ap-south-1:340432489895:secret:Secret_biu-rds-dataproducts-Prod"
+_secrets_client = boto3.client("secretsmanager", region_name="ap-south-1")
+POSTGRES_CONFIG = json.loads(
+    _secrets_client.get_secret_value(SecretId=POSTGRES_SECRET_ARN)["SecretString"]
+)
+
+# JDBC_URL = (
+#     "jdbc:postgresql://biu-rds-dataproducts-prod.cmossdkguata.ap-south-1."
+#     "rds.amazonaws.com:5432/DATA_PRODUCT_PROD"
+# )
+# JDBC_URL_WRITE = JDBC_URL + "?stringtype=unspecified"
+
+# CONNECTION_PROPERTIES = {
+#     "user": "postgres",
+#     "password": "x$-ZwdLm4#gs!?j9CUR3%j",
+#     "driver": "org.postgresql.Driver",
+# }
+JDBC_URL = (
+    f"jdbc:postgresql://{POSTGRES_CONFIG['host']}:{POSTGRES_CONFIG['port']}"
+    f"/{POSTGRES_CONFIG['dbname']}"
+)
+JDBC_URL_WRITE = JDBC_URL + "?stringtype=unspecified"
+
+CONNECTION_PROPERTIES = {
+    "user": POSTGRES_CONFIG["user"],
+    "password": POSTGRES_CONFIG["password"],
+    "driver": "org.postgresql.Driver",
+}
+KAFKA_CONFIG = {
+    "bootstrap_servers": [
+        "b-1.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-2.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-3.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+    ],
+    "security_protocol": "SASL_SSL",
+    "sasl_mechanism": "SCRAM-SHA-512",
+    "sasl_plain_username": "prf_prod_databriks_common_msk_biu_kafka_user",
+    "sasl_plain_password": "prodDEC2026ODB0databriks0Cly1yT9LkqN",
+    "value_serializer": lambda v: json.dumps(v).encode("utf-8"),
+    "api_version": (2, 5, 0),
+    "linger_ms": 20,
+    "retries": 3,
+    "acks": 1,
+}
+
+
+# =====================================================================
+# PUSH LOG CONFIG
+# =====================================================================
+PUSH_LOG_TABLE = "analytics_central.notification_push_logs"
+PUSH_LOG_NOTIFICATION_CATEGORY = "PERFORMANCE"  
+JOB_NAME = args["JOB_NAME"]
+JOB_RUN_ID = sys.argv[sys.argv.index("--JOB_RUN_ID") + 1] if "--JOB_RUN_ID" in sys.argv else None
+PUSH_BATCH_ID = str(uuid.uuid4())
+PUSH_LOG_ROWS = []
+
+PUSH_LOG_SCHEMA = StructType([
+    StructField("notification_id", StringType(), False),
+    StructField("source_notification_id", StringType(), True),
+    StructField("notification_sr_number", StringType(), True),
+    StructField("request_id", StringType(), True),
+    StructField("inner_request_id", StringType(), True),
+    StructField("communication_id", StringType(), True),
+    StructField("batch_id", StringType(), True),
+    StructField("emp_code", StringType(), False),
+    StructField("user_id", StringType(), True),
+    StructField("source", StringType(), True),
+    StructField("app_id", StringType(), True),
+    StructField("app_name", StringType(), True),
+    StructField("platform", StringType(), True),
+    StructField("notification_category", StringType(), True),
+    StructField("notification_subcategory", StringType(), True),
+    StructField("title", StringType(), True),
+    StructField("template_name", StringType(), True),
+    StructField("body", StringType(), True),
+    StructField("payload", StringType(), True),
+    StructField("kafka_topic", StringType(), True),
+    StructField("kafka_partition", IntegerType(), True),
+    StructField("kafka_offset", LongType(), True),
+    StructField("publish_status", StringType(), False),
+    StructField("error_message", StringType(), True),
+    StructField("glue_job_name", StringType(), True),
+    StructField("glue_job_run_id", StringType(), True),
+    StructField("source_created_at", TimestampType(), True),
+    StructField("published_at", TimestampType(), True),
+    StructField("read_status", StringType(), True),
+    StructField("read_at", TimestampType(), True),
+])
+
+
+# =====================================================================
+# HELPERS
+# =====================================================================
+def build_deeplink(arya_query):
+    if DEEPLINK_PATH:
+        return DEEPLINK_PATH
+    return f"/arya?query={urllib.parse.quote(arya_query, safe='')}&autosend=true"
+
+
+def normalize_code(v):
+    """50000131 / '50000131' / 50000131.0 / Decimal -> '50000131'"""
+    if v is None:
+        return ""
+    s = str(v).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
+
+
+def create_kafka_message(employee_code, message_text):
+    return {
+        "refId": None,
+        "customerId": None,
+        "loanAccountNumber": None,
+        "callerApplication": None,
+        "productId": None,
+        "leadId": None,
+        "requestId": str(uuid.uuid4()),
+        "smsCommunicationRequests": [],
+        "whatsappCommunicationRequests": [],
+        "emailCommunicationRequests": [],
+        "appNotificationRequests": [
+            {
+                "refId": None,
+                "customerId": None,
+                "loanAccountNumber": None,
+                "callerApplication": None,
+                "productId": None,
+                "leadId": None,
+                "communicationId": str(uuid.uuid4()),
+                "requestId": str(uuid.uuid4()),
+                "source": SOURCE,
+                "appId": APP_ID,
+                "appName": APP_NAME,
+                "userId": str(employee_code),
+                "deviceId": None,
+                "message": {
+                    "data": {"deeplinkPath": build_deeplink(ARYA_QUERY)},
+                    "notification": {
+                        "title": NOTIFICATION_TITLE,
+                        "templateName": TEMPLATE_NAME,
+                        "body": {
+                            "HL": message_text,
+                            "LAP": "", "MLAP": "", "PL": "", "UBL": "", "UCL": "",
+                        },
+                        "image": None,
+                    },
+                    "androidConfig": None,
+                    "webpushConfig": None,
+                    "apnsConfig": None,
+                    "token": None,
+                    "topic": None,
+                    "condition": None,
+                    "fcmOptions": None,
+                },
+                "eventTrackerDetails": None,
+            }
+        ],
+        "ivrCommunicationRequests": [],
+        "source": SOURCE,
+    }
+
+
+def build_push_log_row(employee_code, message, status,
+                       partition=None, offset=None, published_at=None, error=None):
+    emp_code = str(employee_code or "").strip()
+    message = message or {}
+    app_req = (message.get("appNotificationRequests") or [{}])[0]
+    msg = app_req.get("message") or {}
+    notif = msg.get("notification") or {}
+    app_id = app_req.get("appId")
+    platform = None
+    if app_id:
+        platform = "ANDROID" if ":android:" in app_id else ("IOS" if ":ios:" in app_id else None)
+
+    return (
+        f"{emp_code}_{uuid.uuid4()}",
+        None,
+        None,
+        message.get("requestId"),
+        app_req.get("requestId"),
+        app_req.get("communicationId"),
+        PUSH_BATCH_ID,
+        emp_code,
+        app_req.get("userId", emp_code),
+        app_req.get("source"),
+        app_id,
+        app_req.get("appName"),
+        platform,
+        PUSH_LOG_NOTIFICATION_CATEGORY,
+        USECASE_KEY,
+        notif.get("title", NOTIFICATION_TITLE),
+        notif.get("templateName"),
+        json.dumps(notif["body"]) if "body" in notif else None,
+        json.dumps(message) if message else None,
+        KAFKA_TOPIC,
+        partition,
+        offset,
+        status,
+        str(error)[:2000] if error else None,
+        JOB_NAME,
+        JOB_RUN_ID,
+        None,
+        published_at,
+        "UNREAD" if status == "SUCCESS" else None,
+        None,
+    )
+
+
+def write_push_logs(spark, log_rows):
+    if not log_rows:
+        print("[PUSH LOG] No rows to write.")
+        return
+    try:
+        print(f"[PUSH LOG] Writing {len(log_rows)} rows to {PUSH_LOG_TABLE}...")
+        spark.createDataFrame(log_rows, PUSH_LOG_SCHEMA).write.jdbc(
+            url=JDBC_URL_WRITE,
+            table=PUSH_LOG_TABLE,
+            mode="append",
+            properties=CONNECTION_PROPERTIES,
+        )
+        print("[PUSH LOG] Rows written successfully.")
+    except Exception as e:
+        print(f"[PUSH LOG] WARNING - Failed to write push logs: {e}")
+
+
+# =====================================================================
+# SNOWFLAKE READ
+# =====================================================================
+def fetch_audience(spark):
+    """Returns (ordered list of (code, message), stats dict)."""
+    if "PASTE SNOWFLAKE QUERY HERE" in SNOWFLAKE_QUERY or not SNOWFLAKE_QUERY.strip():
+        raise ValueError("SNOWFLAKE_QUERY is still the placeholder - paste the query first.")
+
+    print("Querying Snowflake ...")
+    df = bu.read_spark_df_from_sf(spark, SF_ENV, SNOWFLAKE_QUERY, QUERY_TAG, SF_ROLE_OR_WH)
+
+    cols = {c.upper(): c for c in df.columns}
+    missing = [c for c in (ID_COL, MSG_COL) if c not in cols]
+    if missing:
+        raise ValueError(f"Snowflake output missing column(s) {missing}. Got: {df.columns}")
+
+    rows = df.select(cols[ID_COL], cols[MSG_COL]).collect()
+
+    stats = {"rows": len(rows), "blank_id": 0, "blank_msg": 0, "duplicates": 0}
+    seen, audience = set(), []
+    for r in rows:
+        code = normalize_code(r[0])
+        text = (r[1] or "").strip()
+        if not code:
+            stats["blank_id"] += 1
+            continue
+        if not text:
+            stats["blank_msg"] += 1
+            continue
+        if code in seen:
+            stats["duplicates"] += 1
+            continue
+        seen.add(code)
+        audience.append((code, text))
+
+    if len(audience) > MAX_ROWS:
+        print(f"WARNING - {len(audience)} recipients exceed MAX_ROWS ({MAX_ROWS}). Truncating.")
+        audience = audience[:MAX_ROWS]
+
+    print(f"Snowflake rows      : {stats['rows']}")
+    print(f"Dropped blank ID    : {stats['blank_id']}")
+    print(f"Dropped blank msg   : {stats['blank_msg']}")
+    print(f"Dropped duplicates  : {stats['duplicates']}")
+    print(f"Valid recipients    : {len(audience)}")
+    for code, text in audience[:3]:
+        print(f"  sample -> {code}: {text[:120]}")
+    return audience, stats
+
+
+def build_recipients(audience):
+    """Test users always (own message if present, else a sample), then real users."""
+    msg_by_code = dict(audience)
+    sample = audience[0][1] if audience else FALLBACK_TEST_MESSAGE
+
+    recipients, seen = [], set()
+    for code in TEST_USER_EMPLOYEE_CODES:
+        if code not in seen:
+            seen.add(code)
+            recipients.append((code, msg_by_code.get(code, sample)))
+
+    if INCLUDE_REAL_USERS:
+        for code, text in audience:
+            if code not in seen:
+                seen.add(code)
+                recipients.append((code, text))
+
+    print(f"Recipients: {len(recipients)} "
+          f"(test={len(TEST_USER_EMPLOYEE_CODES)}, "
+          f"real={len(recipients) - len(TEST_USER_EMPLOYEE_CODES)})")
+    return recipients
+
+
+# =====================================================================
+# PUBLISH
+# =====================================================================
+def publish(producer, recipients):
+    stats = {"total": len(recipients), "ok": 0, "failed": 0, "errors": []}
+
+    def on_success(message, code, metadata):
+        stats["ok"] += 1
+        PUSH_LOG_ROWS.append(build_push_log_row(
+            code, message, "SUCCESS",
+            partition=metadata.partition, offset=metadata.offset,
+            published_at=datetime.utcnow(),
+        ))
+
+    def on_error(message, code, exc):
+        stats["failed"] += 1
+        err = f"Send failed (employeeCode={code}): {exc}"
+        print(err)
+        if len(stats["errors"]) < 50:
+            stats["errors"].append(err)
+        PUSH_LOG_ROWS.append(build_push_log_row(code, message, "FAILED", error=exc))
+
+    print(f"Publishing {len(recipients)} events to {KAFKA_TOPIC} ...")
+    for idx, (code, text) in enumerate(recipients, start=1):
+        message = None
+        try:
+            message = create_kafka_message(code, text)
+            producer.send(KAFKA_TOPIC, value=message) \
+                .add_callback(on_success, message, code) \
+                .add_errback(on_error, message, code)
+        except Exception as e:
+            on_error(message, code, e)
+
+        if idx % FLUSH_EVERY == 0:
+            producer.flush()
+            print(f"Flushed at {idx}/{len(recipients)} (ok={stats['ok']}, failed={stats['failed']})")
+
+    producer.flush()
+    return stats
+
+
+# =====================================================================
+# MAIN
+# =====================================================================
+def main():
+    spark = SparkSession.builder.appName("SudTopLeadsNudge").getOrCreate()
+    producer = None
+
+    print("=" * 72)
+    print("Top SUD Leads Nudge - Snowflake to Kafka")
+    print("=" * 72)
+    print(f"Title       : {NOTIFICATION_TITLE}")
+    print(f"Deeplink    : {build_deeplink(ARYA_QUERY)}")
+    print(f"Mode        : {'TEST + REAL' if INCLUDE_REAL_USERS else 'TEST ONLY'}")
+    print(f"Test users  : {TEST_USER_EMPLOYEE_CODES}")
+    print(f"MAX_ROWS    : {MAX_ROWS}")
+    print("=" * 72)
+
+    try:
+        audience, sf_stats = fetch_audience(spark)
+        recipients = build_recipients(audience)
+
+        if not recipients:
+            print("No recipients. Exiting cleanly.")
+            return
+
+        producer = KafkaProducer(**KAFKA_CONFIG)
+        print("Connected to Kafka.")
+        stats = publish(producer, recipients)
+
+        print("\n" + "=" * 72)
+        print("PIPELINE EXECUTION SUMMARY")
+        print("=" * 72)
+        print(f"Snowflake rows     : {sf_stats['rows']}")
+        print(f"Valid audience     : {len(audience)}")
+        print(f"Recipients         : {stats['total']}")
+        print(f"Published OK       : {stats['ok']}")
+        print(f"Failed             : {stats['failed']}")
+        if stats["total"]:
+            print(f"Success Rate       : {stats['ok'] / stats['total'] * 100:.2f}%")
+        if stats["errors"]:
+            print("\nErrors (first 10):")
+            for e in stats["errors"][:10]:
+                print(f"  - {e}")
+        print("=" * 72)
+
+        if stats["total"] and stats["ok"] == 0:
+            raise RuntimeError("All sends failed.")
+        print("Pipeline completed successfully!")
+
+    except KafkaError as e:
+        print(f"PIPELINE FAILED - KAFKA ERROR: {e}")
+        raise
+    except Exception as e:
+        print(f"PIPELINE FAILED: {e}")
+        raise
+    finally:
+        if producer:
+            try:
+                producer.flush()
+            finally:
+                producer.close()
+            print("Kafka connection closed.")
+        write_push_logs(spark, PUSH_LOG_ROWS)
+
+
+if __name__ == "__main__":
+    main()
