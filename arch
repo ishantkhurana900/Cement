@@ -1,0 +1,2851 @@
+ 
+
+Problem Statement (Mandatory):
+Functional Requirement  (Mandatory):
+Mocks Screenshot
+Business Goal 
+Non-Functional Requirement  (Mandatory)
+API Non-Functional Requirement (Mandatory)
+Database Non-Functional Requirement (Mandatory)
+[HLD & LLD]Constraints Considered 
+[HLD]Previous Design References
+[HLD]Architecture Diagram
+[HLD]System/Component Design - (multiple options with the recommendation)
+[HLD]Sequence Diagram ECW
+[HLD]Data Design
+External Data Sources
+[HLD]Security Design
+[HLD]Resilience Analysis
+[HLD]External System Dependencies 
+[HLD]Cost Analysis
+[LLD]Sequence Diagram
+GET KYP Selection Api
+POST KYP Submit api -->
+POST Feedback ApiFeedback api -->
+Sequence Flow:
+POST Offer Central Flowoffers api -->
+Sequence Flow:
+GET Offer Central FlowFilters api -->
+Sequence Flow:
+POST Offer Central FlowDownload offer api -->
+Sequence Flow:
+Get Offer Central FlowSuggestions api -->
+Search Suggestions Flow:
+Click Suggestion Flow:
+POST Kpi Compass Flowfeedback api -->
+Sequence Flow:
+POST Kpi Compass Flow
+Sequence Flow:
+POST Kpi Compass Flow
+Sequence Flow:
+GET Reports Flow
+GET Reports Flow
+GET Reports Flow
+GET Credit home page Flow
+GET Credit  percentileStats Flow
+GET Credit empScoreData Flow
+GET Reports Flow
+GET GNP Report Flow
+GET Cards Flow
+My Incentive Flow
+Generate Incentive Payslip Flow
+Team Incentive Flow
+GET RCA bot Chat Flow
+Incentive Ai Planner Flow
+Flow 1: Initial Plan Selection (selectedPlan = null)
+Flow 2: Existing Plan Selection (selectedPlan already exists)
+[LLD]Interface Design
+[LLD]Class Diagram
+[LLD]Database Model
+[LLD]Data Sensitivity
+[LLD]Security Review
+[HLD]Services Reused
+[HLD]New Services (Check this before creating new service if something can be reused https://mypiramal-my.sharepoint.com/:x:/r/personal/sandip_mahanta_piramal_com/_layouts/15/Doc.aspx?sourcedoc=%7B0A99DE82-A112-4998-9CB7-B37A0B0DAB2B%7D&file=ServiceList2023.xlsx&wdLOR=c380DE843-E5B8-E24A-894E-9ED98C9D6768&action=default&mobileredirect=true )
+[LLD]New External Integrations(Mandatory)
+[LLD]New Alerts required
+[LLD]New Metrics required
+[LLD]API Documentation & Lead data dictionary documentation
+Login Service API
+Analytics Central Orchestrator Service API
+Incentive Service APIs:
+Get individual incentive:
+Get individual incentive payslip:
+Get generate individual incentive payslip :
+API to get team incentives:
+RCA bot API:
+QVP APIS :
+Incentive Ai Planner Flow :
+Tech debts added as part of the design
+
+Problem Statement (Mandatory):
+Current State: Piramal Finance's analytics ecosystem is fragmented with dashboards (KPI Compass, Incentive Dashboard) and tools (Arya Chatbot) scattered across multiple systems with separate access points.
+
+Key Issues:
+
+Multiple URLs and authentication points for different analytics tools
+
+Poor discoverability of available dashboards 
+
+Heavy dependency on technical teams for analytics needs
+
+Desired Solution: A unified Analytics Central platform that consolidates all analytics assets into a single, secure access point with role-based permissions and self-service capabilities.
+
+Functional Requirement  (Mandatory):
+The functional requirements include:
+
+Core Modules
+
+User Authentication & Authorization
+
+Single Sign-On (SSO) integration using existing login-service
+
+Role-based access control with three primary roles: ADMIN, SALES, CREDIT
+
+Token-based authentication with session management
+
+Integration with existing auth-service and rbac-service
+
+Dashboard Management
+
+Display in-house dashboards (Incentive Dashboard) as internal design
+
+Integrate external dashboards (KPI Compass, Swayam) via iframe embedding
+
+Support role-based dashboard visibility and access control
+
+Provide dashboard configuration and URL management through admin interface
+
+Incentive Module
+
+My Incentive that allows users to view their earned incentives and track progress over the month
+
+Team Incentive that is designed for managers and senior personnel to track employee performance and manage team incentives effectively.
+
+Mocks Screenshot
+Design Link 1      Design Link 2   Design Link 3
+
+Business Goal 
+Create a unified Analytics Central platform to consolidate scattered analytics assets (dashboards, chatbots) into a single access point, improving employee productivity and analytics adoption while reducing operational overhead through centralized governance and role-based access control.
+
+Non-Functional Requirement  (Mandatory)
+<latency, tps to be supported, resiliency, security (dealing with sensitive data)>
+
+API Non-Functional Requirement (Mandatory)
+API
+
+Peak TPS
+
+MoM Growth on TPS
+
+95 Percentile latency
+
+MoM Growth on latency
+
+ GET /api/v1/acos/cards
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/is/incentive/{employeeId}
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/is/incentive/{employeeId}/team
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/acos/reports
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/is/incentive/payslip?page={page}&size={size}&sortBy={field}&sortOrder={order}
+
+ 
+
+ 
+
+ 
+
+ 
+
+POST /api/v1/is/incentive/generatePayslip
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/acos/gnpreport
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/is/plans
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/is/plans/selected
+
+ 
+
+ 
+
+ 
+
+ 
+
+PUT /api/v1/is/plans/config
+
+ 
+
+ 
+
+ 
+
+ 
+
+POST /api/v1/acos/kpiCompass/query
+payload:
+{
+”question”:”String”
+}
+
+ 
+
+ 
+
+ 
+
+ 
+
+Offer Central APIs
+
+ 
+
+ 
+
+ 
+
+ 
+
+POST /api/v1/acos/offerCentral/offers?page=1&size=10&sortBy=lanNumber&sortOrder=desc"
+payload:
+{  
+  "selectedZones": ["String","String"],      // Filter value, default "all"
+  "selectedGeos": ["String","String"],       // Filter value, default "all"
+  "selectedClusters": ["String","String"],   // Filter value, default "all"
+  "selectedBranches": ["String","String"],     // Filter value, default "all"
+  "selectedProducts":  ["String","String"],     // Filter value, default "all"
+  "selectedOfferProducts":  ["String","String"],     // Filter value, default "all"
+  "selectedOffersCampaign": ["String","String"],     // Filter value, default "all"
+  "selectedROIBucketing":  ["String","String"],     // Filter value, default "all"
+  "selectedOfferAmountBucketing":  ["String","String"],     // Filter value, default "all"
+ "selectedExistingDisbAmount": ["String","String"],     // Filter value, default "all" else user can selected min and max value
+  “searchedItem“:”String”
+}
+
+ 
+
+ 
+
+ 
+
+ 
+
+POST /api/v1/acos/offerCentral/offers/XXXX
+
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET 
+
+
+
+/offerCentral/suggestion?query=M030&limit=10
+ 
+
+ 
+
+ 
+
+ 
+
+GET  /api/v1/acos/offerCentral/filters/XXXX
+
+ 
+
+ 
+
+ 
+
+ 
+
+POST /api/v1/acos/feedback
+
+ 
+
+ 
+
+ 
+
+ 
+
+Database Non-Functional Requirement (Mandatory)
+No Persistence storage is required
+
+[HLD & LLD]Constraints Considered 
+<Any constraints known at the time of this solution>
+
+[HLD]Previous Design References
+The Analytics Central project builds upon existing systems at Piramal Finance:
+
+RBAC Service: The Role-Based Access Control service that manages user roles and permissions
+
+Login Service: The login service that handles user login and token generation
+
+Auth Service: The Authentication service handles the token validation and user authentication 
+
+Admin Service: Incentive Dashboard will be using admin-service to fetch the sales employees
+
+Existing Analytics Dashboards: KPI Compass, SWAYAM, Self Service Analytics, etc.
+
+[HLD]Architecture Diagram
+Link
+The architecture consists of two main services:
+
+Analytics Central Web (ACW): Frontend application that displays dashboard cards.
+
+Analytics Central Orchestrator Service (ACOS): Backend service handling card and incentive data.
+
+Flow:
+
+Dashboard Cards:
+ACW fetches cards via GET /cards API from ACOS.
+
+Cards linked to external dashboards open in an iframe.
+
+Cards linked to internal dashboards open as ACW internal pages.
+
+ACOS’s Cards Module reads card configurations from cards.yaml file.
+(Earlier, this data was stored in MongoDB; now it is sourced from the YAML file.)
+
+Incentive Flow:
+
+On clicking the Incentive card, ACW opens the incentive page and calls ACOS’s Incentive Module.
+
+ACOS calls Incentive-Service, which further calls BIU-Incentive-Service to fetch data.
+
+biu-incentive-service will call stored procedures from Postgres db to fetch incentive data.
+
+ 
+
+[HLD]System/Component Design - (multiple options with the recommendation)
+System/Component Design of Incentive Dashboard 
+
+Option 1 (Recommended) : Populate incentive database (PostgreSQL) via scheduler
+
+ 
+
+Link
+ 
+
+This pattern uses a scheduled ETL job to periodically pull data from Snowflake and store it in MongoDB.
+
+Pros:
+
+Predictable Costs: Scheduled ETL controls Snowflake expenses.
+
+Fast & Cheap Queries: MongoDB offers quick, low-cost access.
+
+Offline Access: Works even if Snowflake is down.
+
+Consistent Performance: MongoDB delivers stable response times.
+
+Scalable Reads: Efficient for high user loads, especially with Redis.
+
+Optimized Data: ETL can pre-process data for faster UI.
+
+Cons:
+
+ETL Overhead: Needs setup, monitoring, and maintenance.
+
+Duplicate Storage: Data exists in both Snowflake and MongoDB.
+
+Data Delay: ETL lag (e.g., 15 min) affects freshness.
+
+More Complexity: Increases system management effort.
+
+Sync Risks: Schema changes must be carefully handled.
+
+ 
+
+Option 2 : Populate analytics central database (PostgreSQL) via scheduler and using existing incentive-management-service
+
+ 
+
+Link
+ 
+
+Pros:
+
+Predictable Costs: Scheduled ETL controls Snowflake expenses.
+
+Fast & Cheap Queries: MongoDB offers quick, low-cost access.
+
+Offline Access: Works even if Snowflake is down.
+
+Consistent Performance: MongoDB delivers stable response times.
+
+Scalable Reads: Efficient for high user loads, especially with Redis.
+
+Optimized Data: ETL can pre-process data for faster UI.
+
+Cons:
+
+ETL Overhead: Needs setup, monitoring, and maintenance.
+
+Duplicate Storage: Data exists in both Snowflake and MongoDB.
+
+Data Delay: ETL lag (e.g., 15 min) affects freshness.
+
+More Complexity: Increases system management effort.
+
+Sync Risks: Schema changes must be carefully handled.
+
+Option 3 : Incentive service with Snowflake as database
+
+Link
+ 
+
+Pros:
+
+Reusable Service: Central data service for multiple apps, ensuring consistency.
+
+Optimized Queries: Centralized caching and performance tuning.
+
+Centralized Security: Unified access control and audit logging.
+
+Load Balancing: Manages Snowflake connections efficiently.
+
+Robust Error Handling: Supports retries, circuit breakers, and fallbacks.
+
+Consistent APIs: Stable APIs even if data sources change.
+
+Better Monitoring: Centralized logging and usage tracking.
+
+Schema Flexibility: Manages data model changes without breaking consumers.
+
+Cons:
+
+Extra Infrastructure: Requires a new microservice with monitoring and scaling.
+
+Higher Latency: Adds a network hop, increasing response time.
+
+Failure Risk: API downtime can block all data access if not redundant.
+
+Complex Development: Involves more coding, testing, and deployment effort.
+
+More Resources: Needs extra compute and memory.
+
+Operational Load: Adds components to maintain and debug.
+
+Increased Costs: Infrastructure costs for the API layer.
+
+Cache Management: Needs careful cache sync and invalidation.
+
+Option 4 : Direct Snowflake Connection
+
+Link
+ 
+
+This approach connects the AC backend directly to Snowflake for real-time data retrieval.
+
+Pros:
+
+Low Initial Cost: Pay per query with no extra storage or infrastructure needed.
+
+Simple & Fast: Easy to set up with real-time, always up-to-date data.
+
+Easy Debugging: Fewer layers make issue tracking simpler.
+
+Flexible Queries: Supports complex, on-demand queries directly on Snowflake.
+
+Redis Caching: Can cache frequent queries to improve speed and reduce costs.
+
+Cons:
+
+Unpredictable Costs: Usage spikes can lead to higher Snowflake charges.
+
+Variable Performance: May slow down based on Snowflake’s internal load.
+
+Availability Risk: If Snowflake is down, data can’t be fetched.
+
+Network Latency: Each query requires a network call, adding delay.
+
+Connection Management: Needs proper pooling and timeout settings.
+
+Cache Misses: Without Redis hits, fresh queries increase cost and delay.
+
+[HLD]Sequence Diagram ECW
+[HLD]Data Design
+Card Details
+
+{
+    "id": "string",
+    "name": "string",
+    "description": "string",
+    "display": {
+      "name": "string",
+      "comingSoon": true
+    },
+    "active": true
+}
+External Data Sources
+Snowflake (Read-Only)
+
+Data Characteristics
+
+Total Tables: 18-20
+
+Data Volume:
+
+Employee Level: ~140K rows, ~35.4 MB
+
+LAN Level: ~14.4M rows, ~1.3 GB
+
+Structure:
+
+Each table contains 80+ columns.
+
+15-20 columns are string/text; remaining are float/decimal.
+
+Growth Rate:
+
+Aggregate Level: ~10K rows/month per table.
+
+LAN Level: ~90K rows/month per table.
+
+Employee Level Tables
+
+Table Name
+
+Size (MB)
+
+ODS_EMP_INCENTIVE_DATA_UCL
+
+2.39 MB
+
+ODS_EMP_INCENTIVE_DATA_UCL_GEO
+
+0.11 MB
+
+ODS_HL_GEO_SCORECARD
+
+0.15 MB
+
+ODS_MLAP_GEO_SCORECARD
+
+0.05 MB
+
+ODS_MSME_GEO_SCORECARD
+
+0.21 MB
+
+HL_CSM_QUARTERLY
+
+0.03 MB
+
+ODS_EMP_INCENTIVE_DATA_BH_CSM
+
+0.10 MB
+
+ODS_EMP_INCENTIVE_DATA_BH_RM_SM
+
+0.27 MB
+
+ODS_EMP_INCENTIVE_DATA_HL_CSM
+
+0.66 MB
+
+ODS_EMP_INCENTIVE_DATA_HL_RM
+
+14.09 MB
+
+ODS_EMP_INCENTIVE_DATA_HL_SM_DSA
+
+1.15 MB
+
+ODS_EMP_INCENTIVE_DATA_HL_SM_DST
+
+5.40 MB
+
+ODS_EMP_INCENTIVE_DATA_MLAP
+
+0.85 MB
+
+ODS_EMP_INCENTIVE_DATA_MSME
+
+4.35 MB
+
+ODS_EMP_INCENTIVE_DATA_PL
+
+3.35 MB
+
+ODS_EMP_INCENTIVE_DATA_PL_GEO
+
+0.12 MB
+
+ODS_EMP_INCENTIVE_DATA_UBL_RM
+
+0.92 MB
+
+ODS_EMP_INCENTIVE_DATA_UBL_SM_CSM
+
+1.03 MB
+
+ 
+
+LAN Level Tables: 
+
+Table Name
+
+Size (MB)
+
+ODS_LAN_LEVEL_INC_DATA_BH_CSM
+
+289.13 MB
+
+ODS_LAN_LEVEL_INC_DATA_BH_RM
+
+300.80 MB
+
+ODS_LAN_LEVEL_INC_DATA_BH_SM_DST
+
+300.23 MB
+
+ODS_LAN_LEVEL_INC_DATA_HL_CSM
+
+77.01 MB
+
+ODS_LAN_LEVEL_INC_DATA_HL_RM
+
+80.30 MB
+
+ODS_LAN_LEVEL_INC_DATA_HL_SM_DSA
+
+76.38 MB
+
+ODS_LAN_LEVEL_INC_DATA_HL_SM_DST
+
+80.29 MB
+
+ODS_LAN_LEVEL_INC_DATA_MSME_ASM
+
+20.31 MB
+
+ODS_LAN_LEVEL_INC_DATA_MSME_CSM
+
+19.94 MB
+
+ODS_LAN_LEVEL_INC_DATA_MSME_RM
+
+21.19 MB
+
+ODS_LAN_LEVEL_INC_DATA_MSME_SM_DSA
+
+21.18 MB
+
+ODS_LAN_LEVEL_INC_DATA_MSME_SM_DST
+
+21.12 MB
+
+ODS_LAN_LEVEL_INC_DATA_UBL_RM
+
+23.46 MB
+
+ 
+
+[HLD]Security Design
+<Identify the security mechanisms that need to be in place to protect the system and data. This includes identifying encryption needs, user access controls, and how to maintain data integrity.>
+
+[HLD]Resilience Analysis
+<List all potential failure / slowness points in the design, and the mitigation plan>
+
+<Retry configurations for the outgoing calls if required>
+
+<Circuit Breaker Configurations for all the outgoing calls [on feign/Rest clients]> <Mandatory>
+
+<Rate limiting configurations for all the incoming calls [on controllers/service impls]> <Mandatory>
+
+[HLD]External System Dependencies 
+<List all potential failure / slowness points in the design, and the mitigation plan around the external dependent system. Add the rollout /rollback plan of the external system if there is any change required to rollout the feature 
+
+How will your service/system behave if a downstream system is choked
+
+How will your service/system behave if an upstream system sends you a burst of traffic> 
+
+[HLD]Launch Controls
+
+<Software rollout strategy>
+
+[HLD]Cost Analysis
+<Provide estimated cost for the proposed solution>
+
+[LLD]Sequence Diagram
+GET KYP Selection Api
+POST KYP Submit api -->
+POST Feedback Api
+
+Feedback api -->
+Sequence Flow:
+ 
+
+API Gateway forwards to Auth Filter.
+
+Auth Filter validates the JWT and populates PiramalSecurityContext (userId + token).
+
+ACOS controller @Valid checks: source non-null enum, sourceId non-blank, feedbackType non-null enum, comment ≤ 1000 chars → 400 otherwise, before any downstream call.
+
+ACOS calls getUserProfile() → Redis cache → Admin Service on miss (same as above); code null → AC-EMP-404.
+
+ACOS builds the enriched, server-trusted payload: the inbound 4 fields plus employeeId, employeeName, employeeEmailId, employeeDesignation from the profile (identity never taken from the request body).
+
+ACOS calls BIU: POST /feedback/{empCode} with the 7-field body (auth headers forwarded; @Retry(3) + @CircuitBreaker).
+
+BIU upserts on (empCode, source, sourceId): SELECT * FROM upsert_feedback(...) — last write wins, so a re-submission overwrites.
+
+Postgres persists the row.
+
+BIU returns { "data": { "status": "Feedback recorded successfully" } }.
+
+ACOS null-checks the envelope (AC-BIU-502 if null) and passes data through unchanged.
+
+ACOS returns 200 OK → Frontend shows a confirmation using data.status.
+
+
+
+POST Offer Central Flow
+
+offers api -->
+Sequence Flow:
+ 
+
+Frontend—> POST /api/v1/acos/offerCentral/offers?page=1&size=10&sortBy=lanNumber&sortOrder=desc
+with filter payload { selectedZones, selectedGeos, selectedCluster, selectedBranch, searchedItem } + JWT—> API Gateway
+
+API Gateway—> forwards to Auth Filter
+
+Auth Filter—> validates JWT, extracts userId—> API Gateway
+
+API Gateway—> forwards authenticated request—> ACOS (Analytics Central Orchestration Service)
+
+ACOS—> GET /admin-service/profile/{userId}—> Admin Service
+
+Admin Service—> returns user profile{ userId, code: "EMP123", firstName, lastName, email, designation, productMapping }—> ACOS
+
+ACOS—> extracts and validates employee code
+
+ACOS—> maps request to BIU payload format:{ pageNumber, pageSize, selectedZones, selectedGeos, selectedCluster, selectedBranch, searchedItem, code }
+
+ACOS—> POST /biu-incentive/api/offers with mapped payload—> BIU Client Service
+
+BIU Client Service—> executes get_employee_offers_paginated() with filters + search—> PostgreSQL
+
+PostgreSQL—> returns offer rows + total count—> BIU Client Service
+
+BIU Client Service—> transforms data into response structure:{ metaData, employeeEmailId, baseIncentiveTable }
+
+BIU Client Service—> returns 200 OK with offer data—> ACOS
+
+ACOS—> (optional) logs audit trail—> PostgreSQL
+
+ACOS—> wraps response in ApiResponse format
+
+ACOS—> returns 200 OK—> API Gateway—> Frontend
+
+Frontend—> renders Offer Central table with pagination + search controls—> User
+
+
+
+
+
+GET Offer Central Flow
+
+Filters api -->
+Sequence Flow:
+ 
+
+Frontend—> POST /api/v1/acos/offerCentral/offers?page=1&size=10&sortBy=lanNumber&sortOrder=desc
+with filter payload { selectedZones, selectedGeos, selectedCluster, selectedBranch, searchedItem } + JWT—> API Gateway
+
+API Gateway—> forwards to Auth Filter
+
+Auth Filter—> validates JWT, extracts userId—> API Gateway
+
+API Gateway—> forwards authenticated request—> ACOS (Analytics Central Orchestration Service)
+
+ACOS—> GET /admin-service/profile/{userId}—> Admin Service
+
+Admin Service—> returns user profile{ userId, code: "EMP123", firstName, lastName, email, designation, productMapping }—> ACOS
+
+ACOS—> extracts and validates employee code
+
+ACOS—> maps request to BIU payload format:{ pageNumber, pageSize, selectedZones, selectedGeos, selectedCluster, selectedBranch, searchedItem, code }
+
+ACOS—> POST /biu-incentive/api/offers with mapped payload—> BIU Client Service
+
+BIU Client Service—> executes get_employee_offers_paginated() with filters + search—> PostgreSQL
+
+PostgreSQL—> returns offer rows + total count—> BIU Client Service
+
+BIU Client Service—> transforms data into response structure:{ metaData, employeeEmailId, baseIncentiveTable }
+
+BIU Client Service—> returns 200 OK with offer data—> ACOS
+
+ACOS—> (optional) logs audit trail—> PostgreSQL
+
+ACOS—> wraps response in ApiResponse format
+
+ACOS—> returns 200 OK—> API Gateway—> Frontend
+
+Frontend—> renders Offer Central table with pagination + search controls—> User
+
+
+POST Offer Central Flow
+
+Download offer api -->
+Sequence Flow:
+User clicks "Download" button for specific offer row
+
+Frontend sends POST /api/v1/acos/offerCentral/offers/M0306565 with JWT to API Gateway
+
+API Gateway forwards incoming request to Auth Filter
+
+Auth Filter validates JWT token (verifies signature, expiration, issuer)
+
+Auth Filter returns authenticated status to API Gateway
+
+API Gateway forwards POST /acos/offerCentral/offers/{lanNumber} with userId from token to Analytics Central Orchestrator (ACOS)
+
+Analytics Central Orchestrator calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns { userId: ..., code: "EMP123", ... }
+
+Analytics Central Orchestrator extracts employee code from profile
+
+Analytics Central Orchestrator calls BIU Client Service: GET /biu-incentive/api/offers/{lanNumber}?empCode=EMP123
+
+BIU Client Service executes: SELECT * FROM get_offer_details_by_lan('M0306565', 'EMP123') in Postgres
+
+Postgres returns offerDetailsRow
+
+BIU Client Service returns offer details with employee metadata to Analytics Central Orchestrator
+
+Analytics Central Orchestrator transforms data to template payload format
+
+Analytics Central Orchestrator calls Document Generation Service: POST /document-generation/offer_details_template with data payload and type: PDF
+
+Document Generation Service renders HTML template and generates PDF using Flying Saucer
+
+Document Generation Service returns base64 PDF response to Analytics Central Orchestrator
+
+Analytics Central Orchestrator decodes base64 PDF to byte array
+
+Analytics Central Orchestrator stores audit log in Postgres (optional)
+
+Postgres confirms audit logged
+
+Analytics Central Orchestrator returns 200 OK with Content-Type: application/pdf, Content-Disposition: attachment; filename=offer_{lanNumber}.pdf, and PDF byte array to API Gateway
+
+API Gateway returns 200 OK with PDF file to Frontend
+
+Frontend triggers browser download of PDF file to User
+
+
+
+
+Get Offer Central Flow
+
+Suggestions api -->
+
+Search Suggestions Flow:
+User types in search box (e.g., "M030")
+
+Frontend debounces input (300ms) and triggers search after 2+ characters
+
+Frontend sends GET /api/v1/offerCentral/search?query=M030\&limit=10 with JWT to API Gateway
+
+API Gateway forwards request to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+API Gateway forwards search request to Analytics Central Orchestrator
+
+Analytics Central Orchestrator calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns { code: "EMP123" }
+
+Analytics Central Orchestrator calls BIU Client Service: GET /biu-incentive/api/offers/search?query=M030\&empCode=EMP123\&limit=10
+
+BIU Client Service executes: search_offers(...) in Postgres
+
+Postgres returns matchingOfferRows
+
+BIU Client Service returns suggestions response to Analytics Central Orchestrator
+
+Analytics Central Orchestrator returns 200 OK to API Gateway
+
+API Gateway returns suggestions list to Frontend
+
+Frontend displays suggestions dropdown to User
+
+ 
+
+Click Suggestion Flow:
+User clicks on suggestion (LAN: M0306565)
+
+Frontend extracts lanNumber, sets searchedItem = "M0306565", and prepares filters with default values (selectedZones: "all", selectedGeos: "all", selectedCluster: "all", selectedBranch: "all")
+
+Frontend sends POST /api/v1/acos/offerCentral/offers?page=1\&size=10\&sortBy=lanNumber\&sortOrder=desc with body containing filters and searchedItem to API Gateway
+
+API Gateway forwards request to Auth Filter
+
+Auth Filter validates JWT and returns authenticated status
+
+API Gateway forwards offers request to Analytics Central Orchestrator
+
+Analytics Central Orchestrator calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns { code: "EMP123" }
+
+Analytics Central Orchestrator calls BIU Client Service: POST /biu-incentive/api/offers with filters + searchedItem + empCode
+
+BIU Client Service executes: SELECT * FROM employee_offers WHERE existing_lan = 'M0306565' AND emp_code = 'EMP123' ORDER BY lan_number DESC LIMIT 10 OFFSET 0
+
+Postgres returns Offer rows
+
+BIU Client Service returns Offer data response to Analytics Central Orchestrator
+
+Analytics Central Orchestrator returns 200 OK with paginated data to API Gateway
+
+API Gateway returns Offer list response to Frontend
+
+Frontend displays Offer Central page filtered by selected LAN to User
+
+ 
+
+
+
+
+POST Kpi Compass Flow
+
+feedback api -->
+Sequence Flow:
+Frontend sends POST request - with feedback payload containing sentiment, feedback text, question, response, intent, and results array, along with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId and productMapping from token
+
+Analytics Central Orchestration Service - receives the feedback request with authenticated user context
+
+Analytics Central Orchestration Service calls Admin Service - to get user profile using userId
+
+Admin Service returns - userId and empId
+
+Analytics Central Orchestration Service extracts empId - from the profile response
+
+Analytics Central Orchestration Service maps - the feedback data to BIU service payload format, including:  
+     - empId (from user profile)
+
+sentiment (Boolean)
+
+feedback (String)
+
+question (String)
+
+response (String)
+
+intent (String)
+
+results (Array of KpiCompassResult objects)
+
+timestamp (generated)
+
+productMapping (from token)
+
+Analytics Central Orchestration Service calls BIU Service - via POST endpoint `/kpi-compass-feedback` with the mapped payload
+
+BIU Service inserts data - into PostgreSQL database table `kpi_compass_feedback`
+
+PostgreSQL confirms - successful insert
+
+BIU Service returns - 200 OK with success message
+
+Analytics Central Orchestration Service - wraps response in standard ApiResponse format
+
+Analytics Central Orchestration Service returns - 200 OK response to API Gateway
+
+Frontend displays —> success confirmation to the user
+
+ 
+
+
+
+
+POST Kpi Compass Flow
+/query api -->
+
+Sequence Flow:
+Frontend sends POST request with payload { "question": "..." } and JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId and productMapping
+
+Analytics Central Orchestration Service calls Admin Service for profile
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId
+
+Analytics Central Orchestration Service calls KPI Compass Service with payload { "question": "...", "productMapping": "..." }
+
+KPI Compass Service executes MongoDB query
+
+MongoDB processes and returns KPI Compass data (response, intent, results data)
+
+KPI Compass Service maps and returns data to Analytics Central Orchestration Service (applies conditional logic based on intent)
+
+Analytics Central Orchestration Service maps to DTO payload
+
+No database storage (unlike reports - no caching needed)
+
+Analytics Central Orchestration Service returns 200 OK response to API Gateway
+
+Frontend renders the KPI Compass results
+
+ 
+
+POST Kpi Compass Flow
+/preview api -->
+
+
+Sequence Flow:
+Frontend sends POST request with payload  and JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId and productMapping
+
+Analytics Central Orchestration Service calls Admin Service for profile
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId
+
+Analytics Central Orchestration Service calls KPI Compass Service with payload { "dashboardLink": "...", "pageName": "..." }
+
+KPI Compass Service executes MongoDB query
+
+MongoDB processes and returns KPI Compass data (response)
+
+KPI Compass Service maps and returns data to Analytics Central Orchestration Service (applies conditional logic based on intent)
+
+Analytics Central Orchestration Service maps to DTO payload
+
+No database storage (unlike reports - no caching needed)
+
+Analytics Central Orchestration Service returns 200 OK response to API Gateway
+
+Frontend renders the KPI Compass results
+
+ 
+
+
+
+
+GET Reports Flow
+Sequence:
+
+Frontend sends GET /api/v1/analytics-central-orchestration-service/reports with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/reports/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_report(empId)
+
+Postgres returns report rows
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response directly to API Gateway
+
+Frontend renders the dashboard
+
+
+
+
+GET Reports Flow
+Sequence:
+
+Frontend sends GET /api/v1/analytics-central-orchestration-service/reports with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/reports/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_report(empId)
+
+Postgres returns report rows
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response directly to API Gateway
+
+Frontend renders the dashboard
+
+GET Reports Flow
+Sequence:
+
+Frontend sends GET /api/v1/analytics-central-orchestration-service/reports with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/reports/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_report(empId)
+
+Postgres returns report rows
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response directly to API Gateway
+
+Frontend renders the dashboard
+
+GET Credit home page Flow
+Sequence:
+
+Frontend sends GET /api/v1/analytics-central-orchestration-service/qvp/parameters/{credit} with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId, empId, and employee_code
+
+Analytics Central Orchestration Service extracts employee_code from profile
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/qvp_get_roles_and_quarters/{employee_code}
+
+BIU-Incentive-Service executes: select * from qvp_get_roles_and_quarters(employee_code)
+
+Postgres returns roles and quarters data
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response with roles and quarters data directly to API Gateway
+
+Frontend displays the roles and quarters
+
+GET Credit  percentileStats Flow
+Sequence:
+
+Frontend sends POST /api/v1/analytics-central-orchestration-service/qvp/percentileStats/{credit} with JWT and request body containing quarter, jobRole, parameterName, customP, filterValue, and updatedCount to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service receives the request with employee_code (from path parameter) and statistics parameters (from request body)
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: POST /biu-incentive/api/qvp/credit/percentileStats/{employee_code} with body containing all statistics parameters
+
+BIU-Incentive-Service executes: select * from pf_inc.percentileStatsCredit(quarter, jobRole, parameterName, customP, filterValue, updatedCount)
+
+Postgres returns raw percentile statistics data
+
+BIU-Incentive-Service processes the query result using processQueryResult() function to format statistical data
+
+BIU-Incentive-Service returns processed percentile statistics to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response with percentile statistics directly to API Gateway
+
+Frontend displays the percentile statistics (charts, graphs, comparisons, etc.) and on changing the values of parameters, api call to backend will be done with updated parameter
+
+GET Credit empScoreData Flow
+Sequence:
+
+Frontend sends POST /api/v1/analytics-central-orchestration-service/qvp/empScoreData/{credit} with JWT and request body containing jobRole and quarter to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service receives the request with employee_code (from path parameter), jobRole and quarter (from request body)
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: POST /biu-incentive/api/qvp/credit/empScoreData/{employee_code} with body containing jobRole and quarter
+
+BIU-Incentive-Service executes: select * from pf_inc.qvp_creditdatafetch(jobRole, quarter)
+
+Postgres returns employee score data rows
+
+BIU-Incentive-Service maps and returns score data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response with score data directly to API Gateway
+
+Frontend displays the complete employee score data and all the simulations will be performed on the employee data on front end only no calls to backend
+
+GET Reports Flow
+
+Sequence:
+
+Frontend sends GET /api/v1/analytics-central-orchestration-service/reports with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/reports/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_report(empId)
+
+Postgres returns report rows
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response directly to API Gateway
+
+Frontend renders the dashboard
+
+GET GNP Report Flow
+
+Sequence:
+
+User opens the "My GNP Report" card in the frontend (ACW)
+
+Frontend checks Frontend Cache for existing report data
+
+If cache hit: Frontend retrieves cached data and renders dashboard immediately
+
+If cache miss: Frontend sends GET /api/v1/analytics-central-orchestration-service/gnpReport with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service checks Backend Cache (Redis/Memory) for userId
+
+If backend cache hit: Analytics Central Orchestration Service retrieves cached report and returns to API Gateway
+
+If backend cache miss: Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId, empId, email, name, product vertical, and designation
+
+Analytics Central Orchestration Service extracts empId and employee details
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/gnpReport/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_gnp_report(empId)
+
+Postgres returns report rows with headers and entries
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service stores report in Backend Cache with TTL (good to have)
+
+Analytics Central Orchestration Service maps to DTO payload matching the GNP report schema
+
+Analytics Central Orchestration Service returns 200 OK response directly to API Gateway
+
+API Gateway forwards response to Frontend
+
+Frontend stores report in Frontend Cache with TTL (must have)
+
+Frontend renders the "My GNP Report" dashboard
+
+ 
+
+ 
+
+GET Cards Flow
+
+Sequence:
+
+Client sends a GET /api/v1/acos/cards request with a valid token.
+
+The Auth Filter validates the token and extracts user identity.
+
+Request reaches the controller.
+
+Controller delegates to the service layer.
+
+Service layer passes the user’s roles to the repository.
+
+CardRepository will return all the cards loaded from cards.yml file
+
+Service will filter the cards based on logged in user role and return it to the client.
+
+ 
+
+My Incentive Flow
+Using the approach Option 1 (Recommended) : Populate incentive database (PostgreSQL) via scheduler
+
+Sequence:
+
+User opens the "My Incentive" card in the frontend (ACW)
+
+Frontend sends GET /api/v1/incentive-service/incentive with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+IncentiveService calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+IncentiveService extracts empId
+
+IncentiveService calls BIU-Incentive-Service: GET /biu-incentive/api/incentive/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_incentive_summary(empId)
+
+Postgres returns incentive rows
+
+BIU-Incentive-Service maps and returns data to IncentiveService
+
+IncentiveService maps to DTO payload
+
+IncentiveService stores processed data in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+IncentiveService returns 200 OK response directly to API Gateway
+
+Frontend renders the dashboard
+—
+
+User clicks "View Payslips"
+
+Frontend sends GET /api/v1/incentive-service/payslip?page={page}&size={size}&sortBy={field}&sortOrder={order} to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+IncentiveService calls Admin Service for empId
+
+IncentiveService calls BIU-Incentive-Service with pagination parameters
+
+BIU-Incentive-Service executes paginated queries in Postgres
+
+Postgres returns payslip data and total count
+
+BIU-Incentive-Service returns paginated response to IncentiveService
+
+IncentiveService logs access/audit trail in Postgres
+
+Postgres confirms audit log entry
+
+IncentiveService returns 200 OK response directly to API Gateway
+
+Frontend renders payslip table with pagination
+
+Generate Incentive Payslip Flow
+Using the approach Option 1 (Recommended) : Populate incentive database (PostgreSQL) via scheduler
+
+
+Sequence:
+
+User clicks “Download Payslip” button in the frontend (ACW)
+
+Frontend sends POST /api/v1/incentive-service/generatePayslip with JSON body { "employeeId": "<employeeId>" } directly to IncentiveService
+
+IncentiveService calls BIU-Incentive-Service: 
+
+GET /biu-incentive/api/generatePayslip/{employeeId}
+BIU-Incentive-Service executes:
+ 
+
+select * from get_comprehensive_payslip_data(empId)
+Postgres returns comprehensivePayslipRows
+
+BIU-Incentive-Service maps and returns comprehensive payslip data to IncentiveService
+
+IncentiveService transforms combined data into template payload format
+
+IncentiveService calls Document Generation Service: 
+
+POST /document-generation/comprehensive_payslip_template with payload and type=PDF
+Document Generation Service renders HTML template with provided data
+
+Document Generation Service generates PDF using Flying Saucer (or similar engine)
+
+Document Generation Service returns base64-encoded PDF blob to IncentiveService
+
+IncentiveService decodes base64 PDF to byte array
+
+IncentiveService optionally stores audit log in Postgres (for tracking/compliance)
+
+Postgres confirms audit log storage
+
+IncentiveService returns 200 OK response with PDF byte stream and headers
+
+Frontend receives PDF file stream and triggers browser download for User
+
+
+
+
+
+Team Incentive Flow
+Using the approach Option 1 (Recommended) : Populate incentive database (PostgreSQL) via scheduler
+
+Sequence:
+
+User opens the “Team Incentive” card in the frontend (ACW).
+
+Frontend sends
+
+GET /incentive-service/incentive/team Authorization: Bearer <JWT> 
+to the API Gateway.
+
+API Gateway forwards the request to the Auth Filter.
+
+Auth Filter
+
+Validates the JWT token (signature, expiration, issuer)
+
+Extracts userId from the token.
+
+Forwards the authenticated request to incentive-service.
+
+IncentiveService calls Admin Service to resolve the employee ID:
+
+GET /admin-service/profile/{userId}
+Admin Service returns a payload containing both userId and empId.
+
+IncentiveService extracts the empId from that profile response.
+
+IncentiveService calls Admin Service again to fetch reporting hierarchy:
+GET /admin-service/hierarchy/{userId}
+
+Admin Service returns a list of team members as List<AdminProfile> (each with employeeId).
+
+IncentiveService iterates over the list and, for each team member, it:
+
+Calls BIU-Incentive Service:
+GET /biu-incentive/api/incentive/{employeeId}
+
+BIU-Incentive executes:
+CALL getMyIncentive(:empId)
+
+Postgres returns incentive rows.
+
+BIU-Incentive maps the rows to structured incentive data.
+
+BIU-Incentive returns the mapped data to IncentiveService.
+
+IncentiveService aggregates all member data into a unified team incentive DTO.
+
+IncentiveService returns the aggregated DTO to IncentiveService.
+
+IncentiveService wraps the result in a 200 OK response and returns it to the API Gateway.
+
+API Gateway returns the response to the Frontend.
+
+Frontend renders the “Team Incentive” dashboard for the user.
+
+GET RCA bot Chat Flow
+
+Sequence:
+
+User opens the "My GNP Report" card in the frontend (ACW)
+
+Frontend checks Frontend Cache for existing report data
+
+If cache hit: Frontend retrieves cached data and renders dashboard immediately
+
+If cache miss: Frontend sends GET /api/v1/analytics-central-orchestration-service/gnpReport with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service checks Backend Cache (Redis/Memory) for userId
+
+If backend cache hit: Analytics Central Orchestration Service retrieves cached report and returns to API Gateway
+
+If backend cache miss: Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId, empId, email, name, product vertical, and designation
+
+Analytics Central Orchestration Service extracts empId and employee details
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/gnpReport/{employeeId}
+
+BIU-Incentive-Service executes: select * from get_employee_gnp_report(empId)
+
+Postgres returns report rows with headers and entries
+
+BIU-Incentive-Service maps and returns data to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service stores report in Backend Cache with TTL (good to have)
+
+Analytics Central Orchestration Service maps to DTO payload matching the GNP report schema
+
+Analytics Central Orchestration Service returns 200 OK response directly to API Gateway
+
+API Gateway forwards response to Frontend
+
+Frontend stores report in Frontend Cache with TTL (must have)
+
+Frontend renders the "My GNP Report" dashboard
+
+
+
+
+Incentive Ai Planner Flow
+Using the approach Option 1 (Recommended) : Populate incentive database (PostgreSQL) via scheduler
+
+
+
+
+Detailed Sequence
+
+Flow 1: Initial Plan Selection (selectedPlan = null)
+User opens the "Incentive AI Planner" page in the frontend (ACW)
+
+Frontend sends GET /api/v1/incentive-service/plans with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Gateway forwards to IncentiveService: GET /plans (userId from token)
+
+IncentiveService calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+IncentiveService extracts empId from profile
+
+IncentiveService calls BIU-Client-Service: GET /plans/{employeeId}
+
+BIU-Client-Service executes: select * from get_employee_plans(employeeId)
+
+Postgres returns plan data with selectedPlan = null
+
+BIU-Client-Service returns data to IncentiveService with stocks information
+
+IncentiveService returns 200 OK response to API Gateway with plan data: { "employeeCode":…, "selectedPlan": null, "stocks": {...} }
+
+Frontend renders plans with stock information
+
+User clicks on a plan button (e.g., "Select Plan-A")
+
+Frontend sends PUT /api/v1/incentive-service/plans/config with body { "selectedPlan": "Plan-A" } to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT
+
+Gateway forwards to IncentiveService: PUT /plans/config with body { "selectedPlan": "Plan-A" }
+
+IncentiveService calls BIU-Client-Service: PUT /plans/config/{employeeId} with body { "employeeCode": 50000131, "selectedPlan": "Plan-A" }
+
+BIU-Client-Service executes: update employee_plans set selected_plan = 'Plan-A' where employee_code = 50000131
+
+Postgres confirms update
+
+BIU-Client-Service returns 200 OK with updated data: { "employeeCode": 50000131, "selectedPlan": "Plan-A" }
+
+IncentiveService returns 200 OK to API Gateway
+
+Frontend receives confirmation (Plan selection confirmed, now fetch detailed plan data)
+
+Frontend sends GET /api/v1/incentive-service/plans/selected to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT
+
+Gateway forwards to IncentiveService: GET /plans/selected
+
+IncentiveService calls BIU-Client-Service: GET /plans/selected/{employeeId}
+
+BIU-Client-Service executes: select * from get_plan_details(employeeId)
+
+Postgres returns detailed plan data with cases and incentive breakdowns
+
+BIU-Client-Service returns detailed plan data to IncentiveService: { "plans": [...], "finalDisbursalDesc": [...] }
+
+IncentiveService returns 200 OK response to API Gateway: { "employeeCode":…, "plans": [...] }
+
+Frontend renders detailed plan view with cases, targets, and incentives
+
+Flow 2: Existing Plan Selection (selectedPlan already exists)
+User opens the "Incentive AI Planner" page in the frontend (ACW)
+
+Frontend sends GET /api/v1/incentive-service/plans with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Gateway forwards to IncentiveService: GET /plans
+
+IncentiveService calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+IncentiveService extracts empId from profile
+
+IncentiveService calls BIU-Client-Service: GET /plans/{employeeId}
+
+BIU-Client-Service executes: select * from get_employee_plans(employeeId)
+
+Postgres returns plan data with selectedPlan = "Plan-A" (not null)
+
+BIU-Client-Service returns data to IncentiveService with stocks and selectedPlan: { "selectedPlan": "Plan-A", "stocks": {...} }
+
+IncentiveService returns 200 OK response to API Gateway: { "employeeCode":…, "selectedPlan": "Plan-A", "stocks": {...} }
+
+Frontend renders plans (Plan-A already selected) and detects selectedPlan is not null
+
+Frontend skips PUT API call (plan already selected, directly call GET for detailed data)
+
+Frontend sends GET /api/v1/incentive-service/plans/selected to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT
+
+Gateway forwards to IncentiveService: GET /plans/selected
+
+IncentiveService calls BIU-Client-Service: GET /plans/selected/{employeeId}
+
+BIU-Client-Service executes: select * from get_plan_details(employeeId)
+
+Postgres returns detailed plan data with cases and incentive breakdowns
+
+BIU-Client-Service returns detailed plan data to IncentiveService: { "plans": [...], "finalDisbursalDesc": [...] }
+
+IncentiveService returns 200 OK response to API Gateway: { "employeeCode":…, "plans": [...] }
+
+Frontend renders detailed plan view with cases, targets, and incentives
+
+ 
+
+[LLD]Interface Design
+<Detailed design of the interfaces that each component will have with other components is done. This involves specifying the exact input and output parameters, format, type, and source/target for each interface.>
+
+[LLD]Class Diagram
+<Provide class diagram using UML>
+
+[LLD]Database Model
+<The detailed database structure is designed. This includes tables, attributes, relationships, indexing strategy, etc., based on the Data Design in the HLD. Database queries that will be used in the application may also be outlined in this stage.>
+
+<Also highlight the archival strategy and classify the collection to entity/audit/log use case>
+
+[LLD]Error Handling
+
+ Error Response Format (Standardized)
+
+All backend services (ACOS, Incentive-Service, BIU-Incentive-Service) will return errors in the following JSON format:
+
+{
+  "errors": [
+    {
+      "errorCode": "INTERNAL_ERROR",
+      "message": "Unable to fetch incentive data",
+      "timestamp": "2025-07-09T10:15:30Z",
+      "path": "/acos/incentive/me"
+    }
+  ]
+}
+Component-wise Handling
+
+ ACOS
+
+Validates tokens, handles downstream failures
+
+Wraps errors in standard response format
+
+Logs request metadata with correlation IDs
+
+Returns appropriate status codes (e.g., 401, 403, 500)
+
+ Incentive-Service
+
+Validates inputs, handles BIU failures
+
+Wraps and forwards BIU errors in standard format
+
+Logs empId, endpoint, and stack trace
+
+ BIU-Incentive-Service
+
+Handles DB exceptions and stored procedure failures
+
+Logs input parameters, procedure name, and failure context
+
+[LLD]Data Sensitivity
+<Dealing with any PII(Personally Identifiable Information) data? If yes, Encryption/masking details needs to be defined>
+
+[LLD]Security Review
+<Any new external integration/or public api, sign-off from infosec team is mandatory>
+
+[LLD]Launch Controls
+
+<Service/Component rollout strategy and cleanup strategy post complete rollout>
+
+[HLD]Services Reused
+S.No
+
+Service Name
+
+Capability Reused
+
+Capability Modified
+
+Capability added
+
+ 1
+
+ 
+
+ 
+
+ 
+
+ 
+
+2
+
+ 
+
+ 
+
+ 
+
+ 
+
+[HLD]New Services (Check this before creating new service if something can be reused https://mypiramal-my.sharepoint.com/:x:/r/personal/sandip_mahanta_piramal_com/_layouts/15/Doc.aspx?sourcedoc=%7B0A99DE82-A112-4998-9CB7-B37A0B0DAB2B%7D&file=ServiceList2023.xlsx&wdLOR=c380DE843-E5B8-E24A-894E-9ED98C9D6768&action=default&mobileredirect=true )
+Service Name
+
+Responsibility of service
+
+API Docs / Swagger reference
+
+ analytics-central-orchestrator-service
+
+Backend service for Analytics Central app
+
+ 
+
+incentive-service
+
+For incentive related information
+
+ 
+
+[LLD]New External Integrations(Mandatory)
+API
+
+rate limiting requirements
+
+configuration
+
+ 
+
+ 
+
+ 
+
+ 
+
+ 
+
+ 
+
+[LLD]New Alerts required
+Alert
+
+Criticality
+
+SOP in case of alert
+
+ 
+
+ 
+
+ 
+
+[LLD]New Metrics required
+Metrics
+
+Expectation
+
+ 
+
+ 
+
+[LLD]API Documentation & Lead data dictionary documentation
+Login Service API
+SSO Login API
+HttpMethod: GET
+Endpoint: 
+
+{host}/api/aps/v1/login/sso
+Request Body:
+{
+  "emailId": String,
+  "password": String,
+  "source": String  //source= ANALYTICS_CENTRAL_APP
+}
+Response Body:
+
+{
+  "accessToken": String,
+  "refreshToken": String
+  ...
+}
+ 
+
+Analytics Central Orchestrator Service API
+Get Reports API
+HttpMethod: GET
+Endpoint: 
+
+
+
+{host}/api/v1/acos/reports 
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+
+
+{ 
+  "data": {
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeJobVertical": "String",
+    "employeeDesignation": "String",
+    "reports": [
+      {
+        "workspaceName": "String",
+        "reportName": "String",
+        "reportLink":"String",
+        "redirect": "Double"
+      }
+    ]
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Post Feedback API
+HttpMethod: Post
+Endpoint: 
+
+
+
+{host}/api/v1/acos/feedback
+Header: Authorization Bearer {{Token}}
+Header: Content-Type application/json
+Request Body:
+
+
+
+{
+  "source": "ENUM",            // required: NOTIFICATION | OFFER | REPORT | KPI_COMPASS
+  "sourceId": "String",        // required, non-blank; the id within that source
+  "feedbackType": "ENUM",      // required: THUMBS_UP | THUMBS_DOWN
+  "comment": "String"          // optional, max 1000 chars
+}
+Response Body:
+
+{
+  "data": {
+    "status": "String"         // message supplied by BIU
+  }
+}
+ 
+
+ 
+
+ 
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Get KYP Selection API
+HttpMethod: GET
+Endpoint:  {host}/api/v1/acos/kyp/selection
+
+
+
+payLoad:
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+
+
+{
+  "data": {
+    "mainProgram": {
+      "customer": ["Salaried", "Self_Employed"],
+      "product": ["MA", "AF", "BH", "HL SAARTHI", "HL SAARTHI PLUS"],
+      "incomeMethod": ["Formal", "Cash_Salaried", "AIP", "Banking", "Cash Profit", "Cash Salary", "Gross Profit", "Liquid Income Program", "Low LTV", "PAT Multiplier", "Pure Pension Income", "Pure Rental", "Pure Rental (Cash)", "RTR", "Salaried", "Surrogate", "LIP", "Others", "Formal_RTR", "AIP_saral", "Gruh_Pravesh"],
+      "tier": ["A", "B", "C", "D", "E"],
+      "collateralGrade": ["A", "B", "C", "D"],
+      "samarthya": ["TRUE", "FALSE"],
+      "cibilScore": ["NTC", "<700", "700-740", "741-770", "771-800", ">800"]
+    },
+    "plusProgram": {
+      "product": ["Yes", "No"],
+      "incomeMethod": ["Salaried Plus Program", "Assessed Income Plus Program", "Banking Plus Program", "Cash Profit Plus Method"],
+      "collateralGrade": ["A", "B", "C", "D"],
+      "cibilScore": ["NTC", "<700", "700-740", "741-770", "771-800", ">800"]
+    }
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+POST KYP Submit API
+HttpMethod: POST
+Endpoint: {host}/api/v1/acos/kyp/submit
+
+
+
+payLoad:
+"
+{
+  "customer": "String",
+  "product": "String",
+  "incomeMethod": "String",
+  "tier": "String",
+  "collateralGrade": "String",
+  "samarthya": "String",
+  "cibilScore": "String"
+}
+"
+Response Body:
+
+
+
+{
+  "data": {
+    "roi": "String",
+    "applicableRoi": "String",
+    "pfAmount": "String"
+  }
+}
+In case of error response:
+
+
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Post Offer Central API
+HttpMethod: Post
+Endpoint: 
+
+
+
+{host}/offerCentral/offers?page=1&size=10&sortBy=payPeriod&sortOrder=desc
+Header: Authorization Bearer {{Token}}
+Payload:
+"
+{  
+  "selectedZones": ["String","String"],      // Filter value, default "all"
+  "selectedGeos": ["String","String"],       // Filter value, default "all"
+  "selectedClusters": ["String","String"],   // Filter value, default "all"
+  "selectedBranches": ["String","String"],     // Filter value, default "all"
+  "selectedProducts":  ["String","String"],     // Filter value, default "all"
+  "selectedOfferProducts":  ["String","String"],     // Filter value, default "all"
+  "selectedOffersCampaign": ["String","String"],     // Filter value, default "all"
+  "selectedROIBucketing":  ["String","String"],     // Filter value, default "all"
+  "selectedOfferAmountBucketing":  ["String","String"],     // Filter value, default "all"
+ "selectedExistingDisbAmount": ["String","String"],     // Filter value, default "all" else user can selected min and max value
+  “searchedItem“:”String”
+}
+"
+Response Body:
+
+
+
+{
+  "data": {
+    "metaData": {
+      "pageNumber": 1,
+      "pageSize": 10,
+      "totalRecords": 100,
+      "totalPages": 10,
+      "hasNextPage": true,
+      "hasPreviousPage": false,
+      "zone": "String",
+      "geo": "String",
+      "cluster": "String",
+      "branch": "String"
+    },
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeProductVertical": "String",
+    "employeeDesignation": "String",
+    "baseIncentiveTable": [
+      {
+        "month": "String",
+        "year": "String",
+        "table": {
+          "headers": [
+            {
+              "headerLabel": "Label_1",
+              "headerType": "String",
+              "headerName": "String",
+              "filterValues": ["Value1", "Value2"]
+            }
+          ],
+          "entries": [
+            {
+              "values": {
+                "Label_1": "UBL Additional Loan",
+                "Label_2": "Rs. 2,50,675"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+ 
+
+Get Offer Central API
+HttpMethod: GET
+Endpoint: 
+
+
+
+{host}/offerCentral/filters/XXXX
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+
+
+{
+  "data": {
+    "filters": {
+       "selectedZones": ["String","String"],      // Filter value, default "all"
+      "selectedGeos": ["String","String"],       // Filter value, default "all"
+  "selectedClusters": ["String","String"],   // Filter value, default "all"
+  "selectedBranches": ["String","String"],     // Filter value, default "all"
+  "selectedProducts":  ["String","String"],     // Filter value, default "all"
+  "selectedOfferProducts":  ["String","String"],     // Filter value, default "all"
+  "selectedOffersCampaign": ["String","String"],     // Filter value, default "all"
+  "selectedROIBucketing":  ["String","String"],     // Filter value, default "all"
+  "selectedOfferAmountBucketing":  ["String","String"],     // Filter value, default "all"
+ "selectedExistingDisbAmount": ["String","String"],     // Filter value, default "all" else user can selected min and max value
+  “searchedItem“:”String”
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Get Offer Central API - Search
+HttpMethod: Post
+Endpoint: 
+
+
+
+{host}/offerCentral/search?query=M030&limit=10
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+
+
+{
+  "data": {
+    "suggestions": [
+      {
+        "id": "1",
+        "displayText": "M0306565 - MR. JAMEELULLA PIRASAB KALBURGI",
+        "matchType": "LAN",
+        "lanNumber": "M0306565",
+        "customerName": "MR. JAMEELULLA PIRASAB KALBURGI",
+        "branch": "Hubballi",
+        "offerProduct": "UBL ADDITIONAL LOAN"
+      },
+      {
+        "id": "2",
+        "displayText": "M0316107 - MRS. LAXMI RAJ",
+        "matchType": "LAN",
+        "lanNumber": "M0316107",
+        "customerName": "MRS. LAXMI RAJ",
+        "branch": "Faridabad",
+        "offerProduct": "UBL ADDITIONAL LOAN"
+      }
+    ],
+    "totalMatches": 2,
+    "hasMore": false
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+Post Offer Central Download API
+HttpMethod: Post
+Endpoint: 
+
+{host}/offerCentral/Offers/XXXX
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+{
+    "data": {
+        "employeeEmailId": "john.doe@piramal.com",
+        "employeeId": "EMP123",
+        "employeeName": "John Doe",
+        "employeeProductVertical": "UBL",
+        "employeeDesignation": "Sales Manager",
+        "existing_lan": "PLSA00166E29",
+        "sourcing_branch": "Chandigarh - Sector 22",
+        "customer": {
+            "id": "5a9c9c37-d5f9-4c00-be4e-fc9e92984fdc",
+            "name": "PANKAJ GUPTA",
+            "mobile": "744303794"
+        },
+        "base_product": "PL",
+        "existing_lan_status": "LIVE",
+        "offer_product": "PL",
+        "offer_program_campaign": "SAFAL_FEB2026",
+        "offer_details": {
+            "amount": 1500000,
+            "roi": 12.99,
+            "tenure": 7
+        }
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+ 
+
+Get KPI COMPASS API
+HttpMethod: POST
+Endpoint: 
+
+
+
+{host}/api/v1/acos/kpiCompass/query
+payLoad:
+{
+"question":"String"
+}
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+
+
+{
+    "data": {
+        "response": "Across all domains:\nYou can find employee attrition data in the **People Summary** dashboard...",
+        "intent": "String",
+        "results": [
+            {
+                "dvOwner": "String",
+                "businessHead": "String",
+                "verticalOwner":"String",
+                "refreshFrequency":"String",
+                "visualName": "String",
+                "description": "String",
+                "pageName": "String",
+                "dashboardName": "String",
+                "dashboardLink": "String",
+                "filtersApplicable": "String",
+                "workspaceName": "String",
+                "dashboardPageId": "String"
+            }
+        ]
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+POST KPI COMPASS PREVIEW API
+HttpMethod: POST
+Endpoint: {host}/api/v1/acos/kpiCompass/preview
+
+
+
+payLoad:
+{
+"dashboardLink":"String",
+"pageName":"String"
+}
+Response Body:
+
+
+
+{
+    "embedToken": "String",
+    "reportId": "String",
+    "dashboardLink": "String",
+    "embedUrl": "String",
+    "pageName": "String"
+}
+In case of error response:
+
+
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+ Feedback Api: 
+
+
+HttpMethod: POST
+Endpoint: 
+
+{host}/api/v1/acos/kpiCompass/takeFeedback
+payLoad:
+{
+    "data": {
+        "sentiment":"Boolean",
+        "feedback":"String",
+        "question":"String",
+        "response": "Across all domains:\nYou can find employee attrition data in the **People Summary** dashboard...",
+        "intent": "String",
+        "results": [
+            {
+                "dvOwner": "String",
+                "businessHead": "String",
+                "verticalOwner":"String",
+                "refreshFrequency":"String",
+                "visualName": "String",
+                "description": "The chart shows the trend of annualised attrition...",
+                "pageName": "People Summary",
+                "dashboardName": "People Summary",
+                "dashboardLink": "https://app.powerbi.com/groups/me/reports/...",
+                "filtersApplicable": "Vertical, Department, Sub-Department, Designation...",
+                "workspaceName": "String",
+                "dashboardPageId": "reports-oouadn-d"
+            }
+        ]
+    }
+}
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+{
+    "data": {
+        "feedbackId":"Integer",
+        "message":"String",
+        "timestamp":"2025-06-26T04:54:43.379Z"
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+ 
+
+Get GNP Report API
+HttpMethod: GET
+Endpoint: 
+
+
+
+{host}/api/v1/acos/gnpreport 
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+
+
+{
+  "data": {
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeProductVertical": "String",
+    "employeeDesignation": "String",
+    "table": {
+      "headers": [
+        {
+          "headerLabel": "Label_1",
+          "headerType": "String",
+          "headerName": "Label Name",
+          "filterValues": ["Value1","Value2"]
+        }
+      ],
+      "entries": [
+        {
+          "values": {
+            "Label_1": "String",
+            "Label_2": "String"
+          }
+        }
+      ]
+    }
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Get Cards API
+HttpMethod: GET
+Endpoint: 
+
+{host}/api/v1/acos/cards 
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+{
+  "data": {
+    "cards": [
+      {
+        "id": "string",
+        "name": "string",
+        "description": "string",
+        "display": {
+          "name": "string",
+          "comingSoon": true
+        },
+        "active": true
+      }
+    ]
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Get User Profile API
+HttpMethod: GET
+Endpoint: 
+
+{host}/api/v1/acos/user/profile 
+Header: Authorization Bearer {{Token}}
+Response Body:
+
+{
+  "data": {
+      "id": "string",
+      "code": "string",
+      "firstName": "string",
+      "lastName": "string"
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Incentive Service APIs:
+Get individual incentive:
+API endpoint: {basePath}/incentive
+
+Response Body:
+
+In case of a successful response:
+
+{
+  "data": {
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeProductVertical": "String",
+    "employeeDesignation": "String",
+    "totalIncentivesEarned": "Double",
+    "overallDisbursement": "Double",
+    "targetAchievement":"String",
+    "monthwiseIncentives": [
+      {
+        "month": "String", // JANUARY, FEBURARY, etc
+        "year": "Double",
+        "amount": "Double"
+      }
+    ],
+    "monthwiseDisbursements": [
+      {
+        "month": "String",
+        "year": "Double",
+        "actualDisb": "Double",
+        "pledgeDisb": "Double",
+        "scoreCardDisb": "Double"
+      }
+    ],
+    "monthwiseIncentiveBreakdownSummary": [
+      {
+        "month": "String",
+        "year": "Double",
+        "baseIncentive(A)":"Double",
+        "nonBaseIncentive(B)":"Double",
+        "recoveryArrearIncentive(C)":"Double",
+        "deferredIncentive(D)":"Double"
+      }
+    ],
+    "monthwiseNonBaseIncentiveBreakDown":[
+        {
+            "month": "String",
+            "year": "Double",
+            "mertics":[
+                {  
+                  "metricName": "String",
+                  "displayName": "String",
+                  "metricValue": "10.0",
+                  "metricType": "Double" // String, Integer, Double
+                }
+            ]
+        }
+    ],
+    "monthwiseRecoveryArrearIncentiveBreakDown":[
+        {
+        "month": "String",
+        "year": "Double",
+        "table": {
+          "headers": [
+            {
+              "headerLabel": "String",
+              "headerType": "String",// String, Integer, Double
+              "headerName": "String"
+            }
+          ],
+            "entries": [
+            {
+              "values": {
+          "LOAN_NUMBER": "BLSA000586F2",
+          "SANCTIONED_AMOUNT": 2440000
+            }
+          }
+        ]
+      }
+          
+      ]
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Get individual incentive payslip:
+API endpoint: {basePath}/payslip?page=1&size=10&sortBy=payPeriod&sortOrder=desc
+
+Response Body:
+
+In case of a successful response:
+
+{ 
+  "data": {
+    "metaData": {
+      "pageNumber": "Double",
+      "pageSize": "Double",
+      "totalRecords": "Double",
+      "totalPages": "Double",
+      "hasNextPage": "Boolean",
+      "hasPreviousPage": "Boolean"
+    },
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeProductVertical": "String",
+    "employeeDesignation": "String",
+    "baseIncentiveTable": [
+      {
+        "month": "String",
+        "year": "Double",
+        "table": {
+          "headers": [
+            {
+              "headerLabel": "String",
+              "headerType": "String",// String, Integer, Double
+              "headerName": "String"
+            }
+          ],
+          "entries": [
+            {
+              "values": {
+          "LOAN_NUMBER": "BLSA000586F2",
+          "SANCTIONED_AMOUNT": 2440000
+        }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+Get generate individual incentive payslip :
+API endpoint: {basePath}/generatePayslip
+
+Response Body:
+
+In case of a successful response:
+
+{ 
+  "data": {
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeProductVertical": "String",
+    "employeeDesignation": "String",
+    "employeeDOJ":"String",
+    "employeeBranchTier":"String",
+    "employeeSMId":"String",
+    "employeeCSMId":"String",
+    "monthwiseIncentiveBreakdownSummary": [
+      {
+        "month": "String",
+        "year": "Double",
+        "baseIncentive(A)":"Double",
+        "nonBaseIncentive(B)":"Double",
+        "recoveryArrearIncentive(C)":"Double",
+        "deferredIncentive(D)":"Double"
+      }
+    ],
+    "monthwiseNonBaseIncentiveBreakDown":[
+        {
+            "month": "String",
+            "year": "Double",
+            "mertics":[
+                {  
+                  "metricName": "String",
+                  "displayName": "String",
+                  "metricValue": "10.0",
+                  "metricType": "Double" // String, Integer, Double
+                }
+            ]
+        }
+    ],
+    "monthwiseRecoveryArrearIncentiveBreakDown":[
+        {
+        "month": "String",
+        "year": "Double",
+        "table": {
+          "headers": [
+            {
+              "headerLabel": "String",
+              "headerType": "String",// String, Integer, Double
+              "headerName": "String"
+            }
+          ],
+          "entries": [
+            {
+              "values": {
+              "label1": "String",
+              "label2": "String"
+            }
+            }
+          ]
+        }
+    ],
+    "baseIncentiveTable": [
+      {
+        "month": "String",
+        "year": "Double",
+        "table": {
+          "headers": [
+            {
+              "headerLabel": "String",
+              "headerType": "String",// String, Integer, Double
+              "headerName": "String"
+            }
+          ],
+          "entries": [
+            {
+              "values": {
+          "LOAN_NUMBER": "BLSA000586F2",
+          "SANCTIONED_AMOUNT": 2440000
+        }
+            }
+          ]
+        }
+      }
+    ]
+    }
+}
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+API to get team incentives:
+API endpoint: {basePath}/incentive/team
+
+Response Body:
+
+In case of a successful response:
+
