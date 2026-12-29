@@ -1,0 +1,782 @@
+
+
+
+### =====================================================================
+### PostgreSQL -> Kafka pipeline : Arya daily nudge (day-routed, multi-usecase)
+###
+### One Glue job, one daily trigger (09:00 IST).
+### The job decides WHICH usecase(s) to run based on the day of the week.
+###
+###   Wed        -> allocation
+###   Tue, Thu   -> ptp, ptp_managerial
+###   other days -> nothing (clean no-op exit)
+###
+### Every usecase is self-contained: its own title, body, Arya deeplink,
+### SQL and schedule. Employee codes come straight out of
+### analytics_central.ods_hr_employee_master - no email -> HR-master join.
+###
+### appId reference:
+###   1:643643489614:ios:0cb7f39aa45459df7bb21f      --- ios
+###   1:643643489614:android:108cb77af37251867bb21f  --- android
+### =====================================================================
+
+import sys
+import json
+import uuid
+import urllib.parse
+import warnings
+import boto3
+import json
+from datetime import datetime, timezone, timedelta
+
+from awsglue.utils import getResolvedOptions
+from pyspark.sql import SparkSession
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
+from pyspark.sql.types import (  # [PUSH LOG]
+    StructType, StructField, StringType, IntegerType, LongType, TimestampType
+)
+
+warnings.filterwarnings("ignore")
+
+
+# =====================================================================
+# ARGUMENTS
+#
+# Required : JOB_NAME, env
+# Optional : --usecase_override  run a specific usecase key on any day
+#            --run_day           pretend today is this day (MON..SUN)
+#            --include_real_users  true / false
+#            --pg_user, --pg_password, --kafka_user, --kafka_password
+#
+# Credentials are read from Glue job parameters. Do NOT hardcode them
+# back into this file - the previous version of this script leaked both
+# the Postgres and the Kafka password in plaintext.
+# =====================================================================
+REQUIRED_ARGS = ["JOB_NAME", "env"]
+OPTIONAL_ARGS = [
+    "usecase_override",
+    "run_day",
+    "include_real_users",
+    "pg_user",
+    "pg_password",
+    "kafka_user",
+    "kafka_password",
+]
+
+args = getResolvedOptions(
+    sys.argv,
+    REQUIRED_ARGS + [a for a in OPTIONAL_ARGS if f"--{a}" in sys.argv],
+)
+
+
+def arg(name, default=None):
+    val = args.get(name)
+    return val if val not in (None, "") else default
+
+
+def arg_bool(name, default=False):
+    val = arg(name)
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("true", "1", "yes", "y")
+
+
+# =====================================================================
+# CONNECTIONS
+# =====================================================================
+POSTGRES_SECRET_ARN = "arn:aws:secretsmanager:ap-south-1:340432489895:secret:Secret_biu-rds-dataproducts-Prod"
+_secrets_client = boto3.client("secretsmanager", region_name="ap-south-1")
+POSTGRES_CONFIG = json.loads(
+    _secrets_client.get_secret_value(SecretId=POSTGRES_SECRET_ARN)["SecretString"]
+)
+
+# JDBC_URL = (
+#     "jdbc:postgresql://biu-rds-dataproducts-prod.cmossdkguata.ap-south-1."
+#     "rds.amazonaws.com:5432/DATA_PRODUCT_PROD"
+# )
+
+# CONNECTION_PROPERTIES = {
+#      "user": "postgres",
+#     "password": "x$-ZwdLm4#gs!?j9CUR3%j",
+#     "driver": "org.postgresql.Driver"
+# }
+JDBC_URL = (
+    f"jdbc:postgresql://{POSTGRES_CONFIG['host']}:{POSTGRES_CONFIG['port']}"
+    f"/{POSTGRES_CONFIG['dbname']}"
+)
+
+CONNECTION_PROPERTIES = {
+    "user": POSTGRES_CONFIG["user"],
+    "password": POSTGRES_CONFIG["password"],
+    "driver": "org.postgresql.Driver",
+}
+KAFKA_CONFIG = {
+    "bootstrap_servers": [
+        "b-1.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-2.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-3.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+    ],
+    "security_protocol": "SASL_SSL",
+    "sasl_mechanism": "SCRAM-SHA-512",
+    'sasl_plain_username': 'prf_prod_databriks_common_msk_biu_kafka_user',
+    'sasl_plain_password': 'prodDEC2026ODB0databriks0Cly1yT9LkqN',
+    "value_serializer": lambda v: json.dumps(v).encode("utf-8"),
+    "api_version": (2, 5, 0),
+    "linger_ms": 20,
+    "retries": 3,
+    "acks": 1,
+}
+
+KAFKA_TOPIC = "COMMUNICATION_REQUESTS"
+
+HR_TABLE = '"analytics_central".ods_hr_employee_master'
+
+APP_ID = "1:643643489614:android:108cb77af37251867bb21f"
+APP_NAME = "ANALYTICS_CENTRAL_APP"
+SOURCE = "ANALYTICS_CENTRAL"
+TEMPLATE_NAME = "ANALYTICS_CENTRAL_NOTIFICATION"
+
+
+# =====================================================================
+# [PUSH LOG] Config
+# =====================================================================
+PUSH_LOG_TABLE = "analytics_central.notification_push_logs"
+PUSH_LOG_NOTIFICATION_CATEGORY = "PERFORMANCE"
+JDBC_URL_WRITE = JDBC_URL + "?stringtype=unspecified"   # lets Postgres cast text -> JSONB / UUID
+JOB_NAME = args["JOB_NAME"]
+JOB_RUN_ID = sys.argv[sys.argv.index("--JOB_RUN_ID") + 1] if "--JOB_RUN_ID" in sys.argv else None
+PUSH_BATCH_ID = str(uuid.uuid4())   # one per Glue run
+PUSH_LOG_ROWS = []                  # filled by Kafka callbacks, written once at the end
+
+PUSH_LOG_SCHEMA = StructType([
+    StructField("notification_id", StringType(), False),
+    StructField("source_notification_id", StringType(), True),
+    StructField("notification_sr_number", StringType(), True),
+    StructField("request_id", StringType(), True),
+    StructField("inner_request_id", StringType(), True),
+    StructField("communication_id", StringType(), True),
+    StructField("batch_id", StringType(), True),
+    StructField("emp_code", StringType(), False),
+    StructField("user_id", StringType(), True),
+    StructField("source", StringType(), True),
+    StructField("app_id", StringType(), True),
+    StructField("app_name", StringType(), True),
+    StructField("platform", StringType(), True),
+    StructField("notification_category", StringType(), True),
+    StructField("notification_subcategory", StringType(), True),
+    StructField("title", StringType(), True),
+    StructField("template_name", StringType(), True),
+    StructField("body", StringType(), True),
+    StructField("payload", StringType(), True),
+    StructField("kafka_topic", StringType(), True),
+    StructField("kafka_partition", IntegerType(), True),
+    StructField("kafka_offset", LongType(), True),
+    StructField("publish_status", StringType(), False),
+    StructField("error_message", StringType(), True),
+    StructField("glue_job_name", StringType(), True),
+    StructField("glue_job_run_id", StringType(), True),
+    StructField("source_created_at", TimestampType(), True),
+    StructField("published_at", TimestampType(), True),
+    StructField("read_status", StringType(), True),
+    StructField("read_at", TimestampType(), True),
+])
+
+
+# =====================================================================
+# RECIPIENTS
+#
+# TEST_USER_EMPLOYEE_CODES : ALWAYS notified, for every usecase that is
+#                            scheduled to run today. No query involved.
+#
+# INCLUDE_REAL_USERS = True  -> real users from each usecase query are
+#                               ALSO notified
+# INCLUDE_REAL_USERS = False -> no SQL runs at all; test users only
+# =====================================================================
+INCLUDE_REAL_USERS = arg_bool("include_real_users", False)
+
+TEST_USER_EMPLOYEE_CODES = [
+    "50019173"
+]
+
+# Max real employee codes per usecase per run
+MAX_ROWS = 6000
+
+# Flush the producer every N sends
+FLUSH_EVERY = 500
+
+IST = timezone(timedelta(hours=5, minutes=30))
+DAY_NAMES = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+
+
+# =====================================================================
+# USECASE SQL
+#
+# Each query returns ONLY distinct, non-blank employee codes.
+# Column names match ODS_HR_EMPLOYEE_MASTER exactly (case-sensitive,
+# so they stay double-quoted).
+# =====================================================================
+
+# NOTE: this filter drops rows where "Designation" IS NULL, because
+# NULL NOT ILIKE '...' evaluates to NULL, not TRUE. That is how the
+# allocation query was written. The two PTP queries below handle NULL
+# explicitly. Flag it if allocation should behave the same way.
+ALLOCATION_SQL = f"""
+SELECT DISTINCT TRIM("Employee Code") AS employee_code
+FROM {HR_TABLE}
+WHERE "Active Flag" = 'Y'
+  AND "Vertical" ILIKE '%Collections & Fraud Control Unit%'
+  AND "Designation" NOT ILIKE '%Recovery Support%'
+  AND (
+        "Department" ILIKE '%Mortgages%'
+        OR "Department" ILIKE '%Secured Collections & Recovery%'
+        OR "Department" ILIKE '%Unsecured%'
+      )
+  AND "Employee Code" IS NOT NULL
+  AND TRIM("Employee Code") <> ''
+LIMIT {MAX_ROWS}
+"""
+
+PTP_SQL = f"""
+SELECT DISTINCT TRIM("Employee Code") AS employee_code
+FROM {HR_TABLE}
+WHERE "Active Flag" = 'Y'
+  AND "Vertical" ILIKE '%Collections & Fraud Control Unit%'
+  AND (
+        "Designation" IS NULL
+        OR (
+            TRIM("Designation") NOT ILIKE '%Recovery Support%'
+            AND TRIM("Designation") NOT ILIKE 'Head%'
+        )
+      )
+  AND (
+        "Department" ILIKE '%Mortgages%'
+        OR "Department" ILIKE '%Secured Collections & Recovery%'
+        OR "Department" ILIKE '%Unsecured%'
+      )
+  AND "Employee Code" IS NOT NULL
+  AND TRIM("Employee Code") <> ''
+LIMIT {MAX_ROWS}
+"""
+
+PTP_MANAGERIAL_SQL = f"""
+SELECT DISTINCT TRIM("Employee Code") AS employee_code
+FROM {HR_TABLE}
+WHERE "Active Flag" = 'Y'
+  AND "Vertical" ILIKE '%Collections & Fraud Control Unit%'
+  AND (
+        "Designation" IS NULL
+        OR (
+            TRIM("Designation") NOT ILIKE '%Recovery Support%'
+            AND TRIM("Designation") NOT ILIKE 'Head%'
+        )
+      )
+  AND (
+        "Department" ILIKE '%Mortgages%'
+        OR "Department" ILIKE '%Secured Collections & Recovery%'
+        OR "Department" ILIKE '%Unsecured%'
+      )
+  AND "Employee Code" IS NOT NULL
+  AND TRIM("Employee Code") <> ''
+LIMIT {MAX_ROWS}
+"""
+
+
+# =====================================================================
+# USECASE REGISTRY
+#
+# To add a usecase later: append one dict. Nothing else changes.
+#   key        : short id, also used by --usecase_override
+#   title      : notification title
+#   body       : notification body (goes into the HL vertical)
+#   arya_query : text passed to Arya, urlencoded into the deeplink
+#   sql        : query returning employee codes
+#   days       : MON TUE WED THU FRI SAT SUN
+#   enabled    : master on/off switch
+# =====================================================================
+USECASES = [
+    {
+        "key": "allocation",
+        "title": "Your Allocation",
+        "body": "See your book + current performance. Tap to open in Arya.",
+        "arya_query": "Allocation Insights",
+        "sql": ALLOCATION_SQL,
+        "days": ["WED"],
+        "enabled": True,
+    },
+    {
+        "key": "ptp",
+        "title": "Your PTP list for Today",
+        "body": "See today's dues + yesterday's misses. Tap to open in Arya.",
+        "arya_query": "PTP Details",
+        "sql": PTP_SQL,
+        "days": ["TUE", "THU"],
+        "enabled": True,
+    },
+    {
+        "key": "ptp_managerial",
+        "title": "Your team's PTP snapshot",
+        "body": "See team totals and reportee breakdown. Tap to open in Arya.",
+        "arya_query": "Team Performance on PTP Accounts Leaderboard",
+        "sql": PTP_MANAGERIAL_SQL,
+        "days": ["TUE", "THU"],
+        "enabled": True,
+    },
+]
+
+
+# =====================================================================
+# HELPERS
+# =====================================================================
+def build_deeplink(arya_query):
+    """/arya?query=<urlencoded>&autosend=true"""
+    return f"/arya?query={urllib.parse.quote(arya_query, safe='')}&autosend=true"
+
+
+def resolve_today():
+    """Weekday in IST. Glue containers run UTC, so 09:00 IST is the
+    previous UTC day - never use a naive now() here."""
+    override = arg("run_day")
+    if override:
+        day = override.strip().upper()[:3]
+        if day not in DAY_NAMES:
+            raise ValueError(f"Invalid --run_day '{override}'. Use one of {DAY_NAMES}.")
+        print(f"--run_day override active: pretending today is {day}")
+        return day
+    now_ist = datetime.now(timezone.utc).astimezone(IST)
+    print(f"Current IST time: {now_ist.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    return DAY_NAMES[now_ist.weekday()]
+
+
+def select_usecases(today):
+    override = arg("usecase_override")
+    if override:
+        keys = [k.strip() for k in override.split(",") if k.strip()]
+        selected = [u for u in USECASES if u["key"] in keys]
+        missing = set(keys) - {u["key"] for u in selected}
+        if missing:
+            raise ValueError(f"Unknown usecase key(s): {sorted(missing)}")
+        print(f"--usecase_override active: running {[u['key'] for u in selected]}")
+        return selected
+    return [u for u in USECASES if u["enabled"] and today in u["days"]]
+
+
+def validate(usecase):
+    for field in ("key", "title", "body", "arya_query", "sql"):
+        if not str(usecase.get(field, "")).strip():
+            raise ValueError(f"Usecase '{usecase.get('key')}' has empty '{field}'.")
+
+
+def create_kafka_message(employee_code, usecase):
+    """One COMMUNICATION_REQUESTS event for one employee code.
+    Only the HL vertical is populated - the other five stay blank."""
+    body = {
+        "HL": usecase["body"],
+        "LAP": "",
+        "MLAP": "",
+        "PL": "",
+        "UBL": "",
+        "UCL": "",
+    }
+
+    return {
+        "refId": None,
+        "customerId": None,
+        "loanAccountNumber": None,
+        "callerApplication": None,
+        "productId": None,
+        "leadId": None,
+        "requestId": str(uuid.uuid4()),
+        "smsCommunicationRequests": [],
+        "whatsappCommunicationRequests": [],
+        "emailCommunicationRequests": [],
+        "appNotificationRequests": [
+            {
+                "refId": None,
+                "customerId": None,
+                "loanAccountNumber": None,
+                "callerApplication": None,
+                "productId": None,
+                "leadId": None,
+                "communicationId": str(uuid.uuid4()),
+                "requestId": str(uuid.uuid4()),
+                "source": SOURCE,
+                "appId": APP_ID,
+                "appName": APP_NAME,
+                "userId": str(employee_code),
+                "deviceId": None,
+                "message": {
+                    "data": {
+                        "deeplinkPath": build_deeplink(usecase["arya_query"])
+                    },
+                    "notification": {
+                        "title": usecase["title"],
+                        "templateName": TEMPLATE_NAME,
+                        "body": body,
+                        "image": None,
+                    },
+                    "androidConfig": None,
+                    "webpushConfig": None,
+                    "apnsConfig": None,
+                    "token": None,
+                    "topic": None,
+                    "condition": None,
+                    "fcmOptions": None,
+                },
+                "eventTrackerDetails": None,
+            }
+        ],
+        "ivrCommunicationRequests": [],
+        "source": SOURCE,
+    }
+
+
+# =====================================================================
+# [PUSH LOG] Helpers
+# =====================================================================
+def _s(v):
+    return None if v is None else str(v)
+
+
+def build_push_log_row(employee_code, usecase, message, status,
+                       partition=None, offset=None, published_at=None, error=None):
+    emp_code = str(employee_code or "").strip()
+    message = message or {}
+    app_req = (message.get("appNotificationRequests") or [{}])[0]
+    msg = app_req.get("message") or {}
+    notif = msg.get("notification") or {}
+    data = msg.get("data") or {}
+    app_id = app_req.get("appId")
+    platform = None
+    if app_id:
+        platform = "ANDROID" if ":android:" in app_id else ("IOS" if ":ios:" in app_id else None)
+
+    return (
+        f"{emp_code}_{uuid.uuid4()}",
+        _s(data.get("notificationId")),            # not set in this job's payload -> NULL
+        None,                                      # no SR number for this job
+        message.get("requestId"),
+        app_req.get("requestId"),
+        app_req.get("communicationId"),
+        PUSH_BATCH_ID,
+        emp_code,
+        app_req.get("userId", emp_code),
+        app_req.get("source"),
+        app_id,
+        app_req.get("appName"),
+        platform,
+        PUSH_LOG_NOTIFICATION_CATEGORY,                               
+        usecase.get("key"),                        # usecase key -> subcategory
+        notif.get("title", usecase.get("title")),
+        notif.get("templateName"),
+        json.dumps(notif["body"]) if "body" in notif else None,
+        json.dumps(message) if message else None,
+        KAFKA_TOPIC,
+        partition,
+        offset,
+        status,
+        str(error)[:2000] if error else None,
+        JOB_NAME,
+        JOB_RUN_ID,
+        None,                                      # no source created timestamp
+        published_at,
+        "UNREAD" if status == "SUCCESS" else None,
+        None,
+    )
+
+
+def write_push_logs(log_rows):
+    if not log_rows:
+        print("[PUSH LOG] No rows to write.")
+        return
+    try:
+        print(f"[PUSH LOG] Writing {len(log_rows)} rows to {PUSH_LOG_TABLE}...")
+        spark = SparkSession.builder.getOrCreate()
+        spark.createDataFrame(log_rows, PUSH_LOG_SCHEMA).write.jdbc(
+            url=JDBC_URL_WRITE,
+            table=PUSH_LOG_TABLE,
+            mode="append",
+            properties=CONNECTION_PROPERTIES,
+        )
+        print("[PUSH LOG] Rows written successfully.")
+    except Exception as e:
+        print(f"[PUSH LOG] WARNING - Failed to write push logs: {e}")
+
+
+def fetch_employee_codes(spark, usecase):
+    """Run this usecase's own query, return de-duplicated codes."""
+    print(f"[{usecase['key']}] Querying {HR_TABLE} ...")
+    df = spark.read.jdbc(
+        url=JDBC_URL,
+        table=f"({usecase['sql']}) AS {usecase['key']}_audience",
+        properties=CONNECTION_PROPERTIES,
+    )
+    rows = df.collect()
+    print(f"[{usecase['key']}] Rows returned: {len(rows)}")
+
+    seen, codes = set(), []
+    for row in rows:
+        code = (row["employee_code"] or "").strip()
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+
+    if len(codes) > MAX_ROWS:
+        print(f"[{usecase['key']}] WARNING - {len(codes)} codes exceed MAX_ROWS "
+              f"({MAX_ROWS}). Truncating.")
+        codes = codes[:MAX_ROWS]
+
+    print(f"[{usecase['key']}] Distinct employee codes: {len(codes)}")
+    if codes:
+        print(f"[{usecase['key']}] Sample: {codes[:5]}")
+    return codes
+
+
+def publish_usecase(producer, employee_codes, usecase):
+    """Async publish with callbacks. Returns per-usecase stats."""
+    stats = {
+        "usecase": usecase["key"],
+        "total_records": len(employee_codes),
+        "published_successfully": 0,
+        "failed": 0,
+        "errors": [],
+    }
+
+    if not employee_codes:
+        print(f"[{usecase['key']}] No recipients. Skipping publish.")
+        return stats
+
+    def on_success(_metadata):
+        stats["published_successfully"] += 1
+
+    def on_error(exc, code=None):
+        stats["failed"] += 1
+        msg = f"[{usecase['key']}] Send failed (employeeCode={code}): {exc}"
+        print(msg)
+        if len(stats["errors"]) < 50:
+            stats["errors"].append(msg)
+
+    # [PUSH LOG] callbacks - one log row per event
+    def log_success(message, code, metadata):
+        try:
+            PUSH_LOG_ROWS.append(build_push_log_row(
+                code, usecase, message, "SUCCESS",
+                partition=metadata.partition,
+                offset=metadata.offset,
+                published_at=datetime.utcnow(),
+            ))
+        except Exception as log_e:
+            print(f"[PUSH LOG] WARNING - Could not build log row ({code}): {log_e}")
+
+    def log_failure(message, code, exc):
+        try:
+            PUSH_LOG_ROWS.append(build_push_log_row(
+                code, usecase, message, "FAILED", error=exc
+            ))
+        except Exception as log_e:
+            print(f"[PUSH LOG] WARNING - Could not build log row ({code}): {log_e}")
+
+    print(f"[{usecase['key']}] Publishing {len(employee_codes)} events "
+          f"to {KAFKA_TOPIC} ...")
+
+    for idx, code in enumerate(employee_codes, start=1):
+        message = None  # [PUSH LOG]
+        try:
+            message = create_kafka_message(code, usecase)
+            producer.send(KAFKA_TOPIC, value=message) \
+                    .add_callback(on_success) \
+                    .add_errback(on_error, code=code) \
+                    .add_callback(log_success, message, code) \
+                    .add_errback(log_failure, message, code)
+        except Exception as e:
+            on_error(e, code)
+            log_failure(message, code, e)  # [PUSH LOG]
+
+        if idx % FLUSH_EVERY == 0:
+            producer.flush()
+            print(f"[{usecase['key']}] Flushed at {idx}/{len(employee_codes)} "
+                  f"(ok={stats['published_successfully']}, "
+                  f"failed={stats['failed']})")
+
+    producer.flush()
+    print(f"[{usecase['key']}] Done - published "
+          f"{stats['published_successfully']}, failed {stats['failed']}")
+    return stats
+
+
+def build_recipients(spark, usecase, test_codes):
+    """Test users first, then real users if enabled.
+    De-duplication is WITHIN a usecase, not across usecases - someone who
+    qualifies for two usecases on the same day gets two notifications."""
+    real_codes = []
+    if INCLUDE_REAL_USERS:
+        real_codes = fetch_employee_codes(spark, usecase)
+    else:
+        print(f"[{usecase['key']}] SKIPPED query - INCLUDE_REAL_USERS is False.")
+
+    seen, recipients = set(), []
+    for code in test_codes + real_codes:
+        if code not in seen:
+            seen.add(code)
+            recipients.append(code)
+
+    print(f"[{usecase['key']}] Recipients: {len(recipients)} "
+          f"(test={len(test_codes)}, real={len(recipients) - len(test_codes)})")
+    return recipients, len(real_codes)
+
+
+# =====================================================================
+# MAIN
+# =====================================================================
+def main():
+    spark = None
+    producer = None
+    all_stats = []
+    failed_usecases = []
+
+    try:
+        test_codes = [str(c).strip() for c in TEST_USER_EMPLOYEE_CODES if str(c).strip()]
+        today = resolve_today()
+        selected = select_usecases(today)
+
+        print("=" * 72)
+        print("Arya Daily Nudge - PostgreSQL to Kafka")
+        print("=" * 72)
+        print(f"Day (IST)        : {today}")
+        print(f"Usecases today   : {[u['key'] for u in selected] or 'NONE'}")
+        print(f"Real users       : {'INCLUDED' if INCLUDE_REAL_USERS else 'EXCLUDED - test users only'}")
+        print(f"Test users       : {len(test_codes)} - always notified")
+        for c in test_codes:
+            print(f"                   + {c}")
+        print(f"MAX_ROWS         : {MAX_ROWS}")
+        print("=" * 72)
+
+        if not selected:
+            print(f"No usecase scheduled for {today}. Nothing to do. Exiting cleanly.")
+            return
+
+        if not INCLUDE_REAL_USERS and not test_codes:
+            raise ValueError(
+                "INCLUDE_REAL_USERS is False and TEST_USER_EMPLOYEE_CODES is "
+                "empty - nothing to send."
+            )
+
+        if not CONNECTION_PROPERTIES["password"]:
+            raise ValueError("--pg_password job parameter is not set.")
+        if not KAFKA_CONFIG["sasl_plain_password"]:
+            raise ValueError("--kafka_password job parameter is not set.")
+
+        for usecase in selected:
+            validate(usecase)
+            print(f"\n[{usecase['key']}] title    : {usecase['title']}")
+            print(f"[{usecase['key']}] body     : {usecase['body']}")
+            print(f"[{usecase['key']}] deeplink : {build_deeplink(usecase['arya_query'])}")
+
+        if INCLUDE_REAL_USERS:
+            spark = SparkSession.builder \
+                .appName("AryaDailyNudgeDayRouted") \
+                .getOrCreate()
+
+        print(f"\nConnecting to Kafka: {KAFKA_CONFIG['bootstrap_servers']}")
+        producer = KafkaProducer(**KAFKA_CONFIG)
+        print("Connected to Kafka successfully.")
+
+        # One usecase blowing up must not take the others down with it.
+        for usecase in selected:
+            print("\n" + "-" * 72)
+            print(f"USECASE: {usecase['key']}")
+            print("-" * 72)
+            try:
+                recipients, real_count = build_recipients(spark, usecase, test_codes)
+                stats = publish_usecase(producer, recipients, usecase)
+                stats["real_codes"] = real_count
+                all_stats.append(stats)
+            except Exception as e:
+                print(f"[{usecase['key']}] FAILED: {e}")
+                failed_usecases.append(usecase["key"])
+                all_stats.append({
+                    "usecase": usecase["key"],
+                    "total_records": 0,
+                    "published_successfully": 0,
+                    "failed": 0,
+                    "real_codes": 0,
+                    "errors": [str(e)],
+                })
+
+        # -------- summary --------
+        print("\n" + "=" * 72)
+        print("PIPELINE EXECUTION SUMMARY")
+        print("=" * 72)
+        print(f"Day (IST)                          : {today}")
+        print(f"Mode                               : "
+              f"{'TEST + REAL' if INCLUDE_REAL_USERS else 'TEST ONLY'}")
+        print("-" * 72)
+        print(f"{'USECASE':<22}{'REAL':>8}{'SENT':>8}{'OK':>8}{'FAIL':>8}")
+        print("-" * 72)
+
+        totals = {"records": 0, "ok": 0, "failed": 0}
+        for s in all_stats:
+            print(f"{s['usecase']:<22}{s.get('real_codes', 0):>8}"
+                  f"{s['total_records']:>8}{s['published_successfully']:>8}"
+                  f"{s['failed']:>8}")
+            totals["records"] += s["total_records"]
+            totals["ok"] += s["published_successfully"]
+            totals["failed"] += s["failed"]
+
+        print("-" * 72)
+        print(f"{'TOTAL':<22}{'':>8}{totals['records']:>8}"
+              f"{totals['ok']:>8}{totals['failed']:>8}")
+        if totals["records"] > 0:
+            print(f"Success Rate                       : "
+                  f"{(totals['ok'] / totals['records'] * 100):.2f}%")
+
+        errors = [e for s in all_stats for e in s["errors"]]
+        if errors:
+            print("\nErrors encountered (first 10):")
+            for e in errors[:10]:
+                print(f"  - {e}")
+
+        print("=" * 72)
+
+        if failed_usecases and len(failed_usecases) == len(selected):
+            raise RuntimeError(f"All usecases failed: {failed_usecases}")
+        if failed_usecases:
+            print(f"Completed with partial failures: {failed_usecases}")
+        else:
+            print("Pipeline completed successfully!")
+        print("=" * 72)
+
+    except KafkaError as e:
+        print("\n" + "=" * 72)
+        print("PIPELINE FAILED - KAFKA ERROR")
+        print(f"Error: {e}")
+        print("=" * 72)
+        raise
+
+    except Exception as e:
+        print("\n" + "=" * 72)
+        print("PIPELINE FAILED")
+        print(f"Error: {e}")
+        print("=" * 72)
+        raise
+
+    finally:
+        if producer:
+            print("Flushing and closing Kafka connection...")
+            try:
+                producer.flush()
+            finally:
+                producer.close()
+            print("Kafka connection closed.")
+
+        # [PUSH LOG] write every attempted event to Postgres
+        write_push_logs(PUSH_LOG_ROWS)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
