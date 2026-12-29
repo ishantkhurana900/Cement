@@ -1,0 +1,570 @@
+### ======================================================================
+### Snowflake -> Kafka pipeline : BCI Insights nudge (Branch Operations Managers)
+###
+### 1. Run SNOWFLAKE_QUERY (returns EMP_CODE, NOTIFICATION_ID,
+###    NOTIFICATION_TITLE, PUSH_MESSAGE, ...)
+### 2. One COMMUNICATION_REQUESTS event per distinct EMP_CODE
+###      userId  = EMP_CODE
+###      title   = NOTIFICATION_TITLE
+###      body.HL = PUSH_MESSAGE
+### 3. Log every attempted send to analytics_central.notification_push_logs
+###      notification_id = NOTIFICATION_ID (from Snowflake)
+###
+### Job parameters
+###   Required : --JOB_NAME --env
+###   Optional : --include_real_users true|false   (default false)
+###              --max_rows
+###              --run_days MON,THU   (overrides RUN_DAYS below)
+###              --force_run true     (ignore the day check, e.g. manual test)
+### appId reference:
+###   1:643643489614:ios:0cb7f39aa45459df7bb21f      --- ios
+###   1:643643489614:android:108cb77af37251867bb21f  --- android
+### ======================================================================
+import sys
+import json
+import uuid
+import urllib.parse
+import warnings
+import boto3
+import json
+from datetime import datetime, timedelta, timezone
+from awsglue.utils import getResolvedOptions
+from pyspark.sql import SparkSession
+from pyspark.sql.types import (
+   StructType, StructField, StringType, IntegerType, LongType, TimestampType
+)
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
+from biu_module import biuutilities as bu
+warnings.filterwarnings("ignore")
+
+# ======================================================================
+# ARGUMENTS
+# ======================================================================
+REQUIRED_ARGS = ["JOB_NAME", "env"]
+OPTIONAL_ARGS = ["include_real_users", "max_rows", "run_days", "force_run"]
+args = getResolvedOptions(
+   sys.argv,
+   REQUIRED_ARGS + [a for a in OPTIONAL_ARGS if f"--{a}" in sys.argv],
+)
+
+def arg(name, default=None):
+   val = args.get(name)
+   return val if val not in (None, "") else default
+
+def arg_bool(name, default=False):
+   val = arg(name)
+   return default if val is None else str(val).strip().lower() in ("true", "1", "yes", "y")
+
+# ======================================================================
+# RUN DAYS  (checked in IST)
+# ======================================================================
+# Days the job is allowed to send. On any other day it exits cleanly
+# without querying Snowflake or sending anything.
+# Use: MON TUE WED THU FRI SAT SUN, or ["ALL"] for every day.
+#   Monday only      -> ["MON"]
+#   Mon and Thu      -> ["MON", "THU"]
+#   Weekdays         -> ["MON", "TUE", "WED", "THU", "FRI"]
+RUN_DAYS = ["MON"]
+_run_days_arg = arg("run_days")
+if _run_days_arg:
+   RUN_DAYS = [d.strip().upper()[:3] for d in _run_days_arg.split(",") if d.strip()]
+FORCE_RUN = arg_bool("force_run", False)
+IST = timezone(timedelta(hours=5, minutes=30))
+_DAY_CODES = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+
+def is_run_day():
+   today = _DAY_CODES[datetime.now(IST).weekday()]
+   return FORCE_RUN or "ALL" in RUN_DAYS or today in RUN_DAYS, today
+
+# ======================================================================
+# NOTIFICATION CONFIG
+# ======================================================================
+# Used only when a row has no NOTIFICATION_TITLE
+DEFAULT_NOTIFICATION_TITLE = "BCI_INSIGHTS"
+# ---------------- DEEPLINK ----------------
+# >>> TODO: PUT THE DEEPLINK HERE <<<
+# Paste the full path, e.g. "/arya?query=<urlencoded query>&autosend=true".
+# If the path contains {notification_id}, it is replaced per user
+# with that user's NOTIFICATION_ID (url-encoded).
+DEEPLINK_PATH = "/arya?query=My%20BCI%20Insights,%20My%20BCI%20Performance&autosend=true"
+USECASE_KEY = "bci_insights"            # goes into push-log subcategory
+APP_ID = "1:643643489614:ios:0cb7f39aa45459df7bb21f"
+APP_NAME = "ANALYTICS_CENTRAL_APP"
+SOURCE = "ANALYTICS_CENTRAL"
+TEMPLATE_NAME = "ANALYTICS_CENTRAL_NOTIFICATION"
+KAFKA_TOPIC = "COMMUNICATION_REQUESTS"
+
+# ======================================================================
+# SNOWFLAKE
+# ======================================================================
+SF_ENV = "prod"
+SF_ROLE_OR_WH = "PROD_BIU_WRITE_NS"
+QUERY_TAG = json.dumps({
+   "team": "BIU", "job": "bci_insights_nudge", "table": "notification_insights_bci",
+   "owner": "50019173", "source": "GLUE",
+})
+# Must return at least EMP_CODE, NOTIFICATION_ID, NOTIFICATION_TITLE, PUSH_MESSAGE.
+SNOWFLAKE_QUERY = """
+with base_table as (
+   select branch_code, branch_name,
+       round(run_off_achievement, 2) as run_off_achievement, round(run_off_target_drr, 2) as run_off_target_drr, round(run_off_score_drr, 2) as run_off_score_drr, round(run_off_target, 2) as RunOff_Qtr_Tgt, -- FOR RUNOFF
+       round(DISB_TARGET_DRR, 2) as DISB_TARGET_DRR, round(disb_achievement, 2) as disb_achievement, round(disbursement_score_drr, 2) as disbursement_score_drr, round(disb_target, 2) as Disb_Qtr_Tgt, -- FOR DISBURSAL
+       round(disb_roi_target, 2) as disb_roi_target, round(disb_roi_achievement, 2) as disb_roi_achievement, round(disb_roi_score, 2) as disb_roi_score, -- FOR ROI (WILL COVER DRR AS WELL AS QTR TGT)
+       attrition_target, attrition_achievement, attrition_score, -- FOR ATTRITION (WILL COVER DRR AS WELL AS QTR TGT)
+       round(fee_income_target_in_lacs_drr, 2) as fee_income_target_in_lacs_drr, round(fee_income_ach, 2) as fee_income_ach, round(fee_income_score_drr, 2) as fee_income_score_drr, round(fee_income_target_in_lacs, 2) as Fee_Inc_Qtr_Tgt, -- FOR FEE INCOME
+       round(dpd_sec_target, 2) as dpd_sec_target, round(dpd_sec_achievement, 2) as dpd_sec_achievement, round(dpd_sec_score, 2) as dpd_sec_score, -- FOR DPD SECURE (WILL COVER DRR AS WELL AS QTR TGT)
+       round(dpd_unsec_target, 2) as dpd_unsec_target, round(dpd_unsec_achievement, 2) as dpd_unsec_achievement, round(dpd_unsec_score, 2) as dpd_unsec_score -- FOR DPD UNSEC (WILL COVER DRR AS WELL AS QTR TGT)
+   from PCHFL_PROD.uno_ds.bci_de_data_daily
+),
+insights as (
+   select distinct branch_code, emp_code, designation, push_message, notification_title, notification_id,
+       LISTAGG(message, '\\n\\n')
+           WITHIN GROUP (ORDER BY msg_order) AS msg
+   from PCHFL_PROD.uno_ds.notification_insights_bci t1
+   where t1.snapshot_date = (select max(snapshot_date) from PCHFL_PROD.uno_ds.notification_insights_bci)
+     and push_message is not null
+     and load_ts = (select max(load_ts) from PCHFL_PROD.uno_ds.notification_insights_bci)
+     and designation = 'Branch Operations Manager'
+   group by all
+),
+email_base as (
+   SELECT distinct lower("Email") as EMAIL, "Employee Code" as empcode, TRY_TO_NUMBER("Location Code") AS LOCATION_CODE
+   from PCHFL_PROD.uno_ds.ods_hr_employee_master
+   where "Active Flag" = 'Y'
+     and TRY_TO_NUMBER("Location Code") in (SELECT DISTINCT branch_code from PCHFL_PROD.uno_ds.bci_de_data_daily)
+)
+select b.email, emp_code, notification_id, notification_title, push_message, a.*, c.msg
+from base_table a
+left join email_base b
+   on a.branch_code = b.location_code
+left join insights c
+   on b.empcode = c.emp_code
+where designation = 'Branch Operations Manager'
+"""
+ID_COL = "EMP_CODE"
+MSG_COL = "PUSH_MESSAGE"
+TITLE_COL = "NOTIFICATION_TITLE"
+NOTIF_ID_COL = "NOTIFICATION_ID"
+
+# ======================================================================
+# RECIPIENTS
+# ======================================================================
+INCLUDE_REAL_USERS = arg_bool("include_real_users", True)
+# Test users: ALWAYS notified.
+# >>> TODO: ADD TEST USER EMPLOYEE CODES HERE <<<
+TEST_USER_EMPLOYEE_CODES = [
+   # "70048814",
+ "80154842",
+   "50019173"
+ ,"80148859","50017327"
+]
+TEST_USER_EMPLOYEE_CODES = [str(c).strip() for c in TEST_USER_EMPLOYEE_CODES if str(c).strip()]
+MAX_ROWS = int(arg("max_rows", 6000))
+FLUSH_EVERY = 500
+# Used only if a test user is not in the Snowflake output AND the output is empty
+FALLBACK_TEST_MESSAGE = "Your branch insights are ready. Tap to open in Arya."
+
+# ======================================================================
+# CONNECTIONS  (unchanged - paste these two blocks from the existing job)
+# ======================================================================
+POSTGRES_SECRET_ARN = "arn:aws:secretsmanager:ap-south-1:340432489895:secret:Secret_biu-rds-dataproducts-Prod"
+_secrets_client = boto3.client("secretsmanager", region_name="ap-south-1")
+POSTGRES_CONFIG = json.loads(
+    _secrets_client.get_secret_value(SecretId=POSTGRES_SECRET_ARN)["SecretString"]
+)
+# JDBC_URL = (
+#   "jdbc:postgresql://biu-rds-dataproducts-prod.cmossdkguata.ap-south-1."
+#   "rds.amazonaws.com:5432/DATA_PRODUCT_PROD"
+# )
+# JDBC_URL_WRITE = JDBC_URL + "?stringtype=unspecified"
+# CONNECTION_PROPERTIES = {
+#     "user": "postgres",
+#     "password": "x$-ZwdLm4#gs!?j9CUR3%j",
+#     "driver": "org.postgresql.Driver",
+# }
+JDBC_URL = (
+    f"jdbc:postgresql://{POSTGRES_CONFIG['host']}:{POSTGRES_CONFIG['port']}"
+    f"/{POSTGRES_CONFIG['dbname']}"
+)
+JDBC_URL_WRITE = JDBC_URL + "?stringtype=unspecified"
+
+CONNECTION_PROPERTIES = {
+    "user": POSTGRES_CONFIG["user"],
+    "password": POSTGRES_CONFIG["password"],
+    "driver": "org.postgresql.Driver",
+}
+
+KAFKA_CONFIG = {
+    "bootstrap_servers": [
+        "b-1.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-2.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-3.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+    ],
+    "security_protocol": "SASL_SSL",
+    "sasl_mechanism": "SCRAM-SHA-512",
+    "sasl_plain_username": "prf_prod_databriks_common_msk_biu_kafka_user",
+    "sasl_plain_password": "prodDEC2026ODB0databriks0Cly1yT9LkqN",
+    "value_serializer": lambda v: json.dumps(v).encode("utf-8"),
+    "api_version": (2, 5, 0),
+    "linger_ms": 20,
+    "retries": 3,
+    "acks": 1,
+}
+
+# ======================================================================
+# PUSH LOG CONFIG
+# ======================================================================
+PUSH_LOG_TABLE = "analytics_central.notification_push_logs"
+PUSH_LOG_NOTIFICATION_CATEGORY = "INCENTIVE"
+JOB_NAME = args["JOB_NAME"]
+JOB_RUN_ID = sys.argv[sys.argv.index("--JOB_RUN_ID") + 1] if "--JOB_RUN_ID" in sys.argv else None
+PUSH_BATCH_ID = str(uuid.uuid4())
+PUSH_LOG_ROWS = []
+PUSH_LOG_SCHEMA = StructType([
+   StructField("notification_id", StringType(), False),
+   StructField("source_notification_id", StringType(), True),
+   StructField("notification_sr_number", StringType(), True),
+   StructField("request_id", StringType(), True),
+   StructField("inner_request_id", StringType(), True),
+   StructField("communication_id", StringType(), True),
+   StructField("batch_id", StringType(), True),
+   StructField("emp_code", StringType(), False),
+   StructField("user_id", StringType(), True),
+   StructField("source", StringType(), True),
+   StructField("app_id", StringType(), True),
+   StructField("app_name", StringType(), True),
+   StructField("platform", StringType(), True),
+   StructField("notification_category", StringType(), True),
+   StructField("notification_subcategory", StringType(), True),
+   StructField("title", StringType(), True),
+   StructField("template_name", StringType(), True),
+   StructField("body", StringType(), True),
+   StructField("payload", StringType(), True),
+   StructField("kafka_topic", StringType(), True),
+   StructField("kafka_partition", IntegerType(), True),
+   StructField("kafka_offset", LongType(), True),
+   StructField("publish_status", StringType(), False),
+   StructField("error_message", StringType(), True),
+   StructField("glue_job_name", StringType(), True),
+   StructField("glue_job_run_id", StringType(), True),
+   StructField("source_created_at", TimestampType(), True),
+   StructField("published_at", TimestampType(), True),
+   StructField("read_status", StringType(), True),
+   StructField("read_at", TimestampType(), True),
+])
+
+# ======================================================================
+# HELPERS
+# ======================================================================
+def build_deeplink(notification_id=None):
+   path = DEEPLINK_PATH
+   if "{notification_id}" in path:
+       path = path.replace(
+           "{notification_id}", urllib.parse.quote(notification_id or "", safe="")
+       )
+   return path
+
+def normalize_code(v):
+   """50000131 / '50000131' / 50000131.0 / Decimal -> '50000131'"""
+   if v is None:
+       return ""
+   s = str(v).strip()
+   if s.endswith(".0"):
+       s = s[:-2]
+   return s
+
+def create_kafka_message(employee_code, message_text, title, notification_id):
+   return {
+       "refId": None,
+       "customerId": None,
+       "loanAccountNumber": None,
+       "callerApplication": None,
+       "productId": None,
+       "leadId": None,
+       "requestId": str(uuid.uuid4()),
+       "smsCommunicationRequests": [],
+       "whatsappCommunicationRequests": [],
+       "emailCommunicationRequests": [],
+       "appNotificationRequests": [
+           {
+               "refId": None,
+               "customerId": None,
+               "loanAccountNumber": None,
+               "callerApplication": None,
+               "productId": None,
+               "leadId": None,
+               "communicationId": str(uuid.uuid4()),
+               "requestId": str(uuid.uuid4()),
+               "source": SOURCE,
+               "appId": APP_ID,
+               "appName": APP_NAME,
+               "userId": str(employee_code),
+               "deviceId": None,
+               "message": {
+                   "data": {"deeplinkPath": build_deeplink(notification_id)},
+                   "notification": {
+                       "title": title,
+                       "templateName": TEMPLATE_NAME,
+                       "body": {
+                           "HL": message_text,
+                           "LAP": "", "MLAP": "", "PL": "", "UBL": "", "UCL": "",
+                       },
+                       "image": None,
+                   },
+                   "androidConfig": None,
+                   "webpushConfig": None,
+                   "apnsConfig": None,
+                   "token": None,
+                   "topic": None,
+                   "condition": None,
+                   "fcmOptions": None,
+               },
+               "eventTrackerDetails": None,
+           }
+       ],
+       "ivrCommunicationRequests": [],
+       "source": SOURCE,
+   }
+
+def build_push_log_row(employee_code, notification_id, message, status,
+                      partition=None, offset=None, published_at=None, error=None):
+   emp_code = str(employee_code or "").strip()
+   message = message or {}
+   app_req = (message.get("appNotificationRequests") or [{}])[0]
+   msg = app_req.get("message") or {}
+   notif = msg.get("notification") or {}
+   app_id = app_req.get("appId")
+   platform = None
+   if app_id:
+       platform = "ANDROID" if ":android:" in app_id else ("IOS" if ":ios:" in app_id else None)
+   return (
+       notification_id or f"{emp_code}_{uuid.uuid4()}",
+       None,
+       None,
+       message.get("requestId"),
+       app_req.get("requestId"),
+       app_req.get("communicationId"),
+       PUSH_BATCH_ID,
+       emp_code,
+       app_req.get("userId", emp_code),
+       app_req.get("source"),
+       app_id,
+       app_req.get("appName"),
+       platform,
+       PUSH_LOG_NOTIFICATION_CATEGORY,
+       USECASE_KEY,
+       notif.get("title", DEFAULT_NOTIFICATION_TITLE),
+       notif.get("templateName"),
+       json.dumps(notif["body"]) if "body" in notif else None,
+       json.dumps(message) if message else None,
+       KAFKA_TOPIC,
+       partition,
+       offset,
+       status,
+       str(error)[:2000] if error else None,
+       JOB_NAME,
+       JOB_RUN_ID,
+       None,
+       published_at,
+       "UNREAD" if status == "SUCCESS" else None,
+       None,
+   )
+
+def write_push_logs(spark, log_rows):
+   if not log_rows:
+       print("[PUSH LOG] No rows to write.")
+       return
+   try:
+       print(f"[PUSH LOG] Writing {len(log_rows)} rows to {PUSH_LOG_TABLE}...")
+       spark.createDataFrame(log_rows, PUSH_LOG_SCHEMA).write.jdbc(
+           url=JDBC_URL_WRITE,
+           table=PUSH_LOG_TABLE,
+           mode="append",
+           properties=CONNECTION_PROPERTIES,
+       )
+       print("[PUSH LOG] Rows written successfully.")
+   except Exception as e:
+       print(f"[PUSH LOG] WARNING - Failed to write push logs: {e}")
+
+# ======================================================================
+# SNOWFLAKE READ
+# ======================================================================
+def fetch_audience(spark):
+   """Returns (ordered list of dicts {code, text, title, notif_id}, stats dict)."""
+   if not SNOWFLAKE_QUERY.strip():
+       raise ValueError("SNOWFLAKE_QUERY is empty - paste the query first.")
+   print("Querying Snowflake ...")
+   df = bu.read_spark_df_from_sf(spark, SF_ENV, SNOWFLAKE_QUERY, QUERY_TAG, SF_ROLE_OR_WH)
+   cols = {c.upper(): c for c in df.columns}
+   missing = [c for c in (ID_COL, MSG_COL, TITLE_COL, NOTIF_ID_COL) if c not in cols]
+   if missing:
+       raise ValueError(f"Snowflake output missing column(s) {missing}. Got: {df.columns}")
+   rows = df.select(
+       cols[ID_COL], cols[MSG_COL], cols[TITLE_COL], cols[NOTIF_ID_COL]
+   ).collect()
+   stats = {"rows": len(rows), "blank_id": 0, "blank_msg": 0, "blank_notif_id": 0, "duplicates": 0}
+   seen, audience = set(), []
+   for r in rows:
+       code = normalize_code(r[0])
+       text = (r[1] or "").strip()
+       title = (r[2] or "").strip() or DEFAULT_NOTIFICATION_TITLE
+       notif_id = (str(r[3]) if r[3] is not None else "").strip()
+       if not code:
+           stats["blank_id"] += 1
+           continue
+       if not text:
+           stats["blank_msg"] += 1
+           continue
+       if not notif_id:
+           stats["blank_notif_id"] += 1
+           continue
+       if code in seen:
+           stats["duplicates"] += 1
+           continue
+       seen.add(code)
+       audience.append({"code": code, "text": text, "title": title, "notif_id": notif_id})
+   if len(audience) > MAX_ROWS:
+       print(f"WARNING - {len(audience)} recipients exceed MAX_ROWS ({MAX_ROWS}). Truncating.")
+       audience = audience[:MAX_ROWS]
+   print(f"Snowflake rows      : {stats['rows']}")
+   print(f"Dropped blank ID    : {stats['blank_id']}")
+   print(f"Dropped blank msg   : {stats['blank_msg']}")
+   print(f"Dropped blank notif : {stats['blank_notif_id']}")
+   print(f"Dropped duplicates  : {stats['duplicates']}")
+   print(f"Valid recipients    : {len(audience)}")
+   for a in audience[:3]:
+       print(f"  sample -> {a['code']} [{a['notif_id']}] {a['title']}: {a['text'][:120]}")
+   return audience, stats
+
+def build_recipients(audience):
+   """Test users always (own row if present, else a sample), then real users."""
+   by_code = {a["code"]: a for a in audience}
+   sample = audience[0] if audience else {
+       "text": FALLBACK_TEST_MESSAGE, "title": DEFAULT_NOTIFICATION_TITLE,
+   }
+   recipients, seen = [], set()
+   for code in TEST_USER_EMPLOYEE_CODES:
+       if code in seen:
+           continue
+       seen.add(code)
+       if code in by_code:
+           recipients.append(by_code[code])
+       else:
+           # Not in output: reuse sample text/title with a fresh notification_id
+           recipients.append({
+               "code": code,
+               "text": sample["text"],
+               "title": sample["title"],
+               "notif_id": f"{code}_{uuid.uuid4()}",
+           })
+   if INCLUDE_REAL_USERS:
+       for a in audience:
+           if a["code"] not in seen:
+               seen.add(a["code"])
+               recipients.append(a)
+   print(f"Recipients: {len(recipients)} "
+         f"(test={len(TEST_USER_EMPLOYEE_CODES)}, "
+         f"real={len(recipients) - len(TEST_USER_EMPLOYEE_CODES)})")
+   return recipients
+
+# ======================================================================
+# PUBLISH
+# ======================================================================
+def publish(producer, recipients):
+   stats = {"total": len(recipients), "ok": 0, "failed": 0, "errors": []}
+   def on_success(message, code, notif_id, metadata):
+       stats["ok"] += 1
+       PUSH_LOG_ROWS.append(build_push_log_row(
+           code, notif_id, message, "SUCCESS",
+           partition=metadata.partition, offset=metadata.offset,
+           published_at=datetime.utcnow(),
+       ))
+   def on_error(message, code, notif_id, exc):
+       stats["failed"] += 1
+       err = f"Send failed (employeeCode={code}, notificationId={notif_id}): {exc}"
+       print(err)
+       if len(stats["errors"]) < 50:
+           stats["errors"].append(err)
+       PUSH_LOG_ROWS.append(build_push_log_row(code, notif_id, message, "FAILED", error=exc))
+   print(f"Publishing {len(recipients)} events to {KAFKA_TOPIC} ...")
+   for idx, r in enumerate(recipients, start=1):
+       code, notif_id = r["code"], r["notif_id"]
+       message = None
+       try:
+           message = create_kafka_message(code, r["text"], r["title"], notif_id)
+           producer.send(KAFKA_TOPIC, value=message) \
+               .add_callback(on_success, message, code, notif_id) \
+               .add_errback(on_error, message, code, notif_id)
+       except Exception as e:
+           on_error(message, code, notif_id, e)
+       if idx % FLUSH_EVERY == 0:
+           producer.flush()
+           print(f"Flushed at {idx}/{len(recipients)} (ok={stats['ok']}, failed={stats['failed']})")
+   producer.flush()
+   return stats
+
+# ======================================================================
+# MAIN
+# ======================================================================
+def main():
+   spark = SparkSession.builder.appName("BciInsightsNudge").getOrCreate()
+   producer = None
+   print("=" * 72)
+   print("BCI Insights Nudge - Snowflake to Kafka")
+   print("=" * 72)
+   print(f"Deeplink     : {DEEPLINK_PATH}")
+   print(f"Category     : {PUSH_LOG_NOTIFICATION_CATEGORY}")
+   print(f"Mode         : {'TEST + REAL' if INCLUDE_REAL_USERS else 'TEST ONLY'}")
+   print(f"Test users   : {TEST_USER_EMPLOYEE_CODES}")
+   print(f"MAX_ROWS     : {MAX_ROWS}")
+   print(f"Run days     : {RUN_DAYS}{' (FORCE_RUN)' if FORCE_RUN else ''}")
+   print("=" * 72)
+   ok_to_run, today = is_run_day()
+   if not ok_to_run:
+       print(f"Today is {today} (IST); not in RUN_DAYS {RUN_DAYS}. Skipping - nothing sent.")
+       return
+   try:
+       audience, sf_stats = fetch_audience(spark)
+       recipients = build_recipients(audience)
+       if not recipients:
+           print("No recipients. Exiting cleanly.")
+           return
+       producer = KafkaProducer(**KAFKA_CONFIG)
+       print("Connected to Kafka.")
+       stats = publish(producer, recipients)
+       print("\n" + "=" * 72)
+       print("PIPELINE EXECUTION SUMMARY")
+       print("=" * 72)
+       print(f"Snowflake rows     : {sf_stats['rows']}")
+       print(f"Valid audience     : {len(audience)}")
+       print(f"Recipients         : {stats['total']}")
+       print(f"Published OK       : {stats['ok']}")
+       print(f"Failed             : {stats['failed']}")
+       if stats["total"]:
+           print(f"Success Rate       : {stats['ok'] / stats['total'] * 100:.2f}%")
+       if stats["errors"]:
+           print("\nErrors (first 10):")
+           for e in stats["errors"][:10]:
+               print(f"  - {e}")
+       print("=" * 72)
+       if stats["total"] and stats["ok"] == 0:
+           raise RuntimeError("All sends failed.")
+       print("Pipeline completed successfully!")
+   except KafkaError as e:
+       print(f"PIPELINE FAILED - KAFKA ERROR: {e}")
+       raise
+   except Exception as e:
+       print(f"PIPELINE FAILED: {e}")
+       raise
+   finally:
+       if producer:
+           try:
+               producer.flush()
+           finally:
+               producer.close()
+           print("Kafka connection closed.")
+       write_push_logs(spark, PUSH_LOG_ROWS)
+
+if __name__ == "__main__":
+   main()
