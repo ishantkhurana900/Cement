@@ -1,0 +1,413 @@
+### PostgreSQL to Kafka pipeline - Modified with filters:
+### 1. CREATED_TIMESTAMP = today
+### 2. NOTIFICATION_SUBCATEGORY = 'DISBURSEMENT'
+### 3. EMP_CODE allowlist
+
+
+#### For production IOS
+
+import sys
+from awsglue.transforms import *
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from pyspark.sql import SparkSession
+import warnings
+warnings.filterwarnings("ignore")
+import uuid
+import json
+import boto3
+from datetime import datetime
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
+
+# Get command line arguments
+args = getResolvedOptions(sys.argv, ["JOB_NAME", 'env'])
+
+# Initialize Spark Session
+spark = SparkSession.builder \
+    .appName("PostgreSQLToKafkaExample") \
+    .getOrCreate()
+
+# PostgreSQL connection details (UAT environment)
+POSTGRES_SECRET_ARN = "arn:aws:secretsmanager:ap-south-1:340432489895:secret:Secret_biu-rds-dataproducts-Prod"
+_secrets_client = boto3.client("secretsmanager", region_name="ap-south-1")
+POSTGRES_CONFIG = json.loads(
+    _secrets_client.get_secret_value(SecretId=POSTGRES_SECRET_ARN)["SecretString"]
+)
+# jdbc_url = "jdbc:postgresql://biu-rds-dataproducts-prod.cmossdkguata.ap-south-1.rds.amazonaws.com:5432/DATA_PRODUCT_PROD"
+# connection_properties = {
+#     "user": "postgres",
+#     "password": "x$-ZwdLm4#gs!?j9CUR3%j",
+#     "driver": "org.postgresql.Driver"
+# }
+jdbc_url = (
+    f"jdbc:postgresql://{POSTGRES_CONFIG['host']}:{POSTGRES_CONFIG['port']}"
+    f"/{POSTGRES_CONFIG['dbname']}"
+)
+
+
+connection_properties = {
+    "user": POSTGRES_CONFIG["user"],
+    "password": POSTGRES_CONFIG["password"],
+    "driver": "org.postgresql.Driver",
+}
+# Kafka configuration (QA environment)
+KAFKA_CONFIG = {
+    'bootstrap_servers': [
+        "b-1.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-2.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096",
+        "b-3.prod-kafka-cluster.0jo6hu.c4.kafka.ap-south-1.amazonaws.com:9096"
+    ],
+    'security_protocol': 'SASL_SSL',
+    'sasl_mechanism': 'SCRAM-SHA-512',
+    'sasl_plain_username': 'prf_prod_databriks_common_msk_biu_kafka_user',
+    'sasl_plain_password': 'prodDEC2026ODB0databriks0Cly1yT9LkqN',
+    'value_serializer': lambda v: json.dumps(v).encode('utf-8'),
+    'api_version': (2, 5, 0)
+}
+
+KAFKA_TOPIC = 'COMMUNICATION_REQUESTS'
+
+# ============================================================
+# CHANGE 3: Employee code allowlist — add/remove codes here
+# ============================================================
+EMP_ALLOWLIST = ["80155525","50000235", "50000314", "50000735", "50000942", "50002009", "50002215", "50012495", "50017285", "50017327", "50017333", "50017368", "50017369", "50017711", "50019112", "50019173", "70000508", "70003517", "70006335", "70006798", "70006981", "70007170", "70007265", "70007450", "70008556", "70008928", "70010564", "70010883", "70011273", "70011501", "70011505", "70012640", "70012879", "70013019", "70013096", "70013142", "70019369", "70021255", "70021772", "70021805", "70024633", "70025005", "70025171", "70025184", "70025198", "70025412", "70028248", "70028797", "70029629", "70031888", "70033744", "70034649", "70038970", "70039246", "70039744", "70039757", "70040034", "70040223", "70040410", "70041012", "70041029", "70042090", "70042163", "70042501", "70042751", "70043267", "70043275", "70043338", "70043777", "70044174", "70044375", "70044463", "70044590", "70044929", "70045007", "70045021", "70045025", "70046355", "70046716", "70047037", "70047299", "70048091", "70048257", "70048749", "70048772", "70048814", "70049232", "70049233", "70049443", "70049737", "70049864", "70050181", "70050199", "70050201", "70050219", "70050239", "70050249", "70050253", "70050521", "70050615", "70050824", "70050831", "70050869", "70051352", "70051663", "70051664", "70051778", "70052025", "70052030", "70052044", "70052128", "70052432", "70052496", "70052608", "70052630", "70052733", "70052823", "70053051", "70053405", "70053440", "70053631", "70053673", "70054318", "70054343", "70054693", "70054771", "70054795", "70054943", "70055089", "70055168", "70055206", "70055886", "70055887", "70055920", "70055923", "70056173", "70056600", "70056697", "70057025", "70057037", "70057309", "70058144", "70058147", "70058148", "70058240", "70058244", "70058311", "70058492", "70058493", "70058496", "70058505", "70058510", "70058843", "70058845", "70059394", "70059882", "70060223", "70060786", "70061154", "70061176", "70061596", "70061602", "70061951", "70061968", "70061985", "70062079", "70062346", "70062634", "70062652", "70062940", "70063311", "70063479", "70063521", "70063710", "70063788", "70064173", "70064383", "70064703", "70064861", "70064864", "70064874", "70064889", "70064901", "70065367", "70065395", "70065618", "70065909", "70065937", "70065969", "70066276", "70066698", "70066719", "70067300", "70067927", "70068534", "70068926", "70069127", "70069130", "70069218", "70069681", "70069683", "70069803", "70069823", "70070185", "70071609", "70071655", "70071993", "70072051", "70072148", "70072346", "70072414", "70072513", "70072602", "70072787", "70072907", "70072969", "70073088", "70073214", "70074073", "70074372", "70074790", "70075152", "70075159", "70075661", "70076034", "70076054", "70076116", "70077159", "70077308", "70077358", "70078586", "70078955", "70079244", "70079313", "70079314", "70079602", "70079845", "70079862", "70080085", "71001365", "71001807", "71001892", "71001923", "71001987", "71002080", "71002132", "71002270", "71002371", "71002372", "71002448", "71002767", "71002961", "71003218", "71003292", "71003356", "71003414", "71003521", "71003602", "71003944", "71004600", "71004846", "71005011", "71005265", "71005369", "71005524", "71005569", "71005676", "71005712", "71005806", "71005887", "71005906", "71006011", "71006067", "71006294", "71006545", "71006588", "71006652", "71006792", "71006813", "71006834", "71006845", "71006886", "71006890", "71007020", "71007213", "71007237", "71007255", "71007331", "71007737", "71007834", "71007983", "71008095", "71008124", "71008132", "71008560", "71009100", "71009180", "71009261", "71009471", "71009515", "71009574", "71010285", "726168", "80000527", "80000535", "80000544", "80000875", "80000891", "80000949", "80001012", "80001025", "80001150", "80001251", "80001431", "80001434", "80001466", "80001553", "80001743", "80001818", "80002203", "80002235", "80002352", "80002395", "80002497", "80002794", "80003308", "80003443", "80003447", "80003600", "80004145", "80004179", "80004439", "80004485", "80004690", "80004814", "80004870", "80005814", "80006123", "80006139", "80006281", "80006346", "80007071", "80007168", "80007404", "80007407", "80007410", "80007878", "80008585", "80008590", "80009612", "80009860", "80009964", "80010020", "80010096", "80010303", "80010436", "80010626", "80010731", "80010826", "80011025", "80011357", "80011551", "80011718", "80012179", "80012248", "80012292", "80013257", "80013289", "80014252", "80014357", "80014358", "80014468", "80014560", "80014593", "80014714", "80015070", "80015563", "80015633", "80015634", "80015727", "80015844", "80015845", "80015925", "80016082", "80016722", "80016768", "80016875", "80017209", "80017516", "80017518", "80018109", "80018238", "80018292", "80018295", "80018330", "80018416", "80018662", "80018707", "80018836", "80020062", "80020063", "80020097", "80020134", "80020196", "80020563", "80020776", "80020905", "80020907", "80020983", "80021110", "80021567", "80021635", "80021702", "80021827", "80022253", "80022394", "80022510", "80022518", "80022522", "80022624", "80022626", "80022628", "80022666", "80022736", "80023011", "80023126", "80023129", "80023280", "80023281", "80023373", "80023419", "80023603", "80023796", "80023925", "80024002", "80024069", "80024242", "80024281", "80024609", "80024772", "80025791", "80025870", "80145707", "80145708", "80145783", "80145949", "80145950", "80146021", "80146461", "80146532", "80147049", "80147065", "80147093", "80147505", "80147742", "80147776", "80148371", "80148422", "80148424", "80148506", "80148682", "80148776", "80148859", "80149101", "80149160", "80149233", "80149830", "80150034", "80150284", "80150359", "80150871", "80151108", "80151543", "80151696", "80152118", "80152281", "80152410", "80152493", "80152494", "80152646", "80152711", "80152824", "80153529", "80153713", "80153760", "80153947", "80154014", "80154202", "80154212", "80154498", "80154611", "80154918", "80155063", "80155066", "80155245", "80155427", "80155460", "80155512", "80155620", "80155705", "80155727", "80155784", "80155818", "80155906", "80156050", "80156399", "80156406", "80156537", "80156735", "80156921", "80156922", "80156923", "80156924", "80156925", "80157004", "80157010", "80157404", "antash"]
+
+
+
+# Build SQL-safe IN clause from allowlist
+emp_allowlist_sql = ", ".join(f"'{e}'" for e in EMP_ALLOWLIST)
+
+# ============================================================
+# CHANGE 1 & 2 & 3: SQL query with all three filters applied
+# ============================================================
+query = f"""
+SELECT
+    "NOTIFICATION_SR_NUMBER",
+    "EMP_CODE",
+    "EMP_NAME",
+    "EMAIL_ID",
+    "VERTICAL",
+    "STATUS",
+    "NOTIFICATION_CATEGORY",
+    "NOTIFICATION_SUBCATEGORY",
+    "NOTIFICATION_TITLE",
+    "NOTIFICATION_DESCRIPTION",
+    "NOTIFICATION_ID",
+    "CREATED_TIMESTAMP",
+    "UPDATE_TIMESTAMP"
+FROM analytics_central.notification_card_amc
+WHERE DATE("CREATED_TIMESTAMP") = CURRENT_DATE
+  AND "NOTIFICATION_SUBCATEGORY" = 'DISBURSEMENT'
+  AND "EMP_CODE"::TEXT IN ({emp_allowlist_sql})
+"""
+
+
+def create_kafka_message(row_dict, batch_request_id):
+    """
+    Create a Kafka message payload in the exact COMMUNICATION_REQUESTS schema
+
+    Args:
+        row_dict: Dictionary containing the row data from PostgreSQL
+        batch_request_id: UUID for the entire batch
+
+    Returns:
+        Dictionary formatted for Kafka publishing with proper schema
+    """
+    # Generate unique UUIDs for all IDs - each should be different
+    communication_id = str(uuid.uuid4())
+    request_id = str(uuid.uuid4())
+    batch_request_id_for_message = str(uuid.uuid4())  # For top-level requestId
+
+    # Get employee code from PostgreSQL data
+    emp_code = str(row_dict.get('EMP_CODE', ''))
+    user_id = emp_code
+
+    # Use NOTIFICATION_ID directly from the PostgreSQL table
+    notification_id = str(row_dict.get('NOTIFICATION_ID', ''))
+
+    # Get notification title from PostgreSQL
+    notification_title = row_dict.get('NOTIFICATION_TITLE', 'Notification')
+
+    # Build the body from NOTIFICATION_DESCRIPTION array
+    # The NOTIFICATION_DESCRIPTION contains an array of strings like:
+    # ["HL: 469 Cr / 1700 Cr. ROM 1, CHN need attention", "MLAP: 28 Cr / ...", ...]
+    notification_description = row_dict.get('NOTIFICATION_DESCRIPTION', [])
+
+    # Initialize body with all verticals as empty strings
+    body = {
+        "HL": "",
+        "LAP": "",
+        "MLAP": "",
+        "PL": "",
+        "UBL": "",
+        "UCL": ""
+    }
+
+    # Parse the notification description array
+    if notification_description:
+        # If it's a list/array, process each item
+        if isinstance(notification_description, (list, tuple)):
+            for item in notification_description:
+                item_str = str(item).strip()
+                # Split by first colon to get vertical and description
+                if ':' in item_str:
+                    parts = item_str.split(':', 1)
+                    vertical_key = parts[0].strip().upper()
+
+                    # Map to body if it's a valid key
+                    # Store the full original string (including the "HL: " prefix)
+                    if vertical_key in body:
+                        body[vertical_key] = item_str  # e.g. "HL: 469 Cr / 1700 Cr. ROM 1"
+                        print(f"DEBUG - Mapped '{vertical_key}' with full value: '{item_str[:50]}...'")
+                    else:
+                        print(f"WARNING - Unknown vertical key '{vertical_key}' in notification description")
+
+        # If it's a string (shouldn't happen based on your data, but handle it anyway)
+        elif isinstance(notification_description, str):
+            # Try to parse as JSON array first
+            try:
+                parsed = json.loads(notification_description)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        item_str = str(item).strip()
+                        if ':' in item_str:
+                            parts = item_str.split(':', 1)
+                            vertical_key = parts[0].strip().upper()
+                            if vertical_key in body:
+                                body[vertical_key] = item_str  # keep full string
+            except Exception:
+                print(f"WARNING - NOTIFICATION_DESCRIPTION is a string, not an array: {notification_description[:100]}")
+        else:
+            print(f"WARNING - NOTIFICATION_DESCRIPTION has unexpected type: {type(notification_description)}")
+
+    print(f"DEBUG - EMP_CODE: {emp_code}, Final body: {body}")
+
+    # Create the message in the exact schema format (array-wrapped structure)
+    message = {
+        "refId": None,
+        "customerId": None,
+        "loanAccountNumber": None,
+        "callerApplication": None,
+        "productId": None,
+        "leadId": None,
+        "requestId": batch_request_id_for_message,
+        "smsCommunicationRequests": [],
+        "whatsappCommunicationRequests": [],
+        "emailCommunicationRequests": [],
+        "appNotificationRequests": [
+            {
+                "refId": None,
+                "customerId": None,
+                "loanAccountNumber": None,
+                "callerApplication": None,
+                "productId": None,
+                "leadId": None,
+                "communicationId": communication_id,
+                "requestId": request_id,
+                "source": "ANALYTICS_CENTRAL",
+                "appId": "1:643643489614:ios:0cb7f39aa45459df7bb21f",
+                "appName": "ANALYTICS_CENTRAL_APP",
+                "userId": user_id,
+                "deviceId": None,
+                "message": {
+                    "data": {
+                        "notificationId": notification_id
+                    },
+                    "notification": {
+                        "title": notification_title,
+                        "templateName": "ANALYTICS_CENTRAL_NOTIFICATION",
+                        "body": body,
+                        "image": None
+                    },
+                    "androidConfig": None,
+                    "webpushConfig": None,
+                    "apnsConfig": None,
+                    "token": None,
+                    "topic": None,
+                    "condition": None,
+                    "fcmOptions": None
+                },
+                "eventTrackerDetails": None
+            }
+        ],
+        "ivrCommunicationRequests": [],
+        "source": "ANALYTICS_CENTRAL"
+    }
+
+    return message
+
+
+def publish_to_kafka(records, batch_size=100):
+    """
+    Publish records to Kafka topic in batches
+
+    Args:
+        records: List of dictionaries containing the data
+        batch_size: Number of records to process in each batch
+
+    Returns:
+        Dictionary with success status and statistics
+    """
+    # ============================================================
+    # CHANGE 3: Python-side allowlist guard (safety net in case
+    # SQL cast behaves unexpectedly with certain data types)
+    # ============================================================
+    records = [r for r in records if str(r.get('EMP_CODE', '')).strip() in EMP_ALLOWLIST]
+    print(f"After Python allowlist filter: {len(records)} records to publish")
+
+    producer = None
+    stats = {
+        'total_records': len(records),
+        'published_successfully': 0,
+        'failed': 0,
+        'errors': []
+    }
+
+    if stats['total_records'] == 0:
+        print("No records to publish after allowlist filtering. Exiting publish step.")
+        return stats
+
+    try:
+        # Create Kafka producer
+        print(f"Connecting to Kafka broker: {KAFKA_CONFIG['bootstrap_servers']}")
+        producer = KafkaProducer(**KAFKA_CONFIG)
+        print("Connected to Kafka successfully!")
+
+        # Generate a batch request ID for all records in this run
+        batch_request_id = str(uuid.uuid4())
+        print(f"Batch Request ID: {batch_request_id}")
+        print(f"Publishing {stats['total_records']} records to topic: {KAFKA_TOPIC}")
+
+        # Publish each record
+        for idx, record in enumerate(records):
+            try:
+                # Create message with UUIDs
+                message = create_kafka_message(record, batch_request_id)
+
+                # Send to Kafka
+                future = producer.send(KAFKA_TOPIC, value=message)
+
+                # Wait for confirmation (with timeout)
+                record_metadata = future.get(timeout=10)
+
+                stats['published_successfully'] += 1
+
+                # Log progress every batch_size records
+                if (idx + 1) % batch_size == 0:
+                    print(f"Published {idx + 1}/{stats['total_records']} records...")
+
+            except Exception as e:
+                stats['failed'] += 1
+                error_msg = f"Failed to publish record {idx} (EMP_CODE={record.get('EMP_CODE', 'N/A')}): {str(e)}"
+                print(error_msg)
+                stats['errors'].append(error_msg)
+                # Continue processing even if individual records fail
+                continue
+
+        print(f"\nPublishing completed!")
+        print(f"Successfully published: {stats['published_successfully']}")
+        print(f"Failed: {stats['failed']}")
+
+    except KafkaError as e:
+        error_msg = f"Kafka Error: {str(e)}"
+        print(error_msg)
+        stats['errors'].append(error_msg)
+        raise
+
+    except Exception as e:
+        error_msg = f"Error in publish_to_kafka: {str(e)}"
+        print(error_msg)
+        stats['errors'].append(error_msg)
+        raise
+
+    finally:
+        # Close producer connection
+        if producer:
+            print("Flushing and closing Kafka connection...")
+            producer.flush()
+            producer.close()
+            print("Kafka connection closed.")
+
+    return stats
+
+
+def main():
+    """
+    Main execution function
+    """
+    try:
+        print("=" * 70)
+        print("PostgreSQL to Kafka Pipeline - Notification Card Data")
+        print("=" * 70)
+        print(f"Filters active:")
+        print(f"  - CREATED_TIMESTAMP : today (CURRENT_DATE)")
+        print(f"  - NOTIFICATION_SUBCATEGORY : DISBURSEMENT")
+        print(f"  - EMP_CODE allowlist : {EMP_ALLOWLIST}")
+        print("=" * 70)
+
+        # Step 1: Read data from PostgreSQL
+        print("\n[STEP 1] Reading data from PostgreSQL...")
+        print(f"Database: {jdbc_url}")
+        print(f"Table: analytics_central.notification_card_amc_testing")
+
+        # Use subquery syntax for complex queries with JDBC
+        postgres_df = spark.read.jdbc(
+            url=jdbc_url,
+            table=f"({query}) AS notification_data",
+            properties=connection_properties
+        )
+
+        record_count = postgres_df.count()
+        print(f"Successfully read {record_count} records from PostgreSQL")
+
+        if record_count == 0:
+            print("No records found matching the filters. Exiting...")
+            return
+
+        # Show sample data
+        print("\nSample data (first 5 rows):")
+        postgres_df.show(5, truncate=False)
+
+        # Step 2: Convert to list of dictionaries
+        print("\n[STEP 2] Converting DataFrame to dictionaries...")
+        records = [row.asDict() for row in postgres_df.collect()]
+        print(f"Converted {len(records)} records")
+
+        # Step 3: Publish to Kafka
+        print("\n[STEP 3] Publishing to Kafka...")
+        stats = publish_to_kafka(records)
+
+        # Step 4: Print final summary
+        print("\n" + "=" * 70)
+        print("PIPELINE EXECUTION SUMMARY")
+        print("=" * 70)
+        print(f"Total Records Read from PostgreSQL : {record_count}")
+        print(f"Records After Allowlist Filter     : {stats['total_records']}")
+        print(f"Successfully Published             : {stats['published_successfully']}")
+        print(f"Failed                             : {stats['failed']}")
+        if stats['total_records'] > 0:
+            print(f"Success Rate                       : {(stats['published_successfully'] / stats['total_records'] * 100):.2f}%")
+
+        if stats['errors']:
+            print("\nErrors encountered:")
+            for error in stats['errors'][:10]:  # Show first 10 errors
+                print(f"  - {error}")
+
+        print("=" * 70)
+        print("Pipeline completed successfully!")
+        print("=" * 70)
+
+    except Exception as e:
+        print("\n" + "=" * 70)
+        print("PIPELINE FAILED")
+        print("=" * 70)
+        print(f"Error: {str(e)}")
+        print("=" * 70)
+        raise
+
+
+if __name__ == "__main__":
+    main()
