@@ -1,0 +1,986 @@
+# run_nudges.py — reads one daily PL incentive extract, assigns each employee at most one incentive nudge
+# (RM/ABSM/BSM rules + a CSM digest rollup), renders template and/or LLM-reworded copy, and writes an
+# audited CSV + XLSX per as-of date. Run: python3 -P run_nudges.py (overrides: --input --output --render-mode --emp-master --no-csm-digest)
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
+
+try:
+    import pandas as pd
+except ImportError:
+    sys.exit("pandas not found — run with /usr/local/bin/python3 -P run_nudges.py")
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -P/-I keep script dir off sys.path; add it explicitly for the sibling guardrails module
+import guardrails
+fmt_rs, fmt_lakh, fmt_pct = guardrails.fmt_rs, guardrails.fmt_lakh, guardrails.fmt_pct
+
+try:
+    import boto3
+    import requests
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    GATEWAY_LIBS = True
+except ImportError:
+    GATEWAY_LIBS = False
+
+
+# ---------------------------------------------------------------- config
+CONFIG = {
+    "input_path": "data/extract_2026-12-15.csv",   # .csv or .pkl
+    "output_dir": "output",
+    "render_mode": "both",   # "both" | "template" | "llm"
+    "emp_master_path": "docs/Emp_master.csv",   # company-wide hierarchy, for the CSM digest's CSM<-BSM rollup
+    "enable_csm_digest": True,
+    "llm_url": "https://biuuatapi.piramalfinance.com/unified-ai-gateway/v1/chat/completions",
+    "llm_model": "azure-gpt-5.6-terra-long-context",
+    "llm_region": "ap-south-1",
+    "llm_project": "analyticscentral_sanjay",
+    "llm_aws_profile": None,     # None = default boto3 chain (env vars / default profile); or a ~/.aws profile name
+    "llm_timeout_s": 45,
+    "llm_workers": 4,            # concurrent gateway calls; raise only if the gateway doesn't 429
+    "llm_retries": 3,            # retries per row before falling back to the template
+    "llm_backoff_s": 3,          # base seconds; doubles per retry on 429/5xx
+}
+
+EM_COLS = ["Employee Code", "Designation", "Reporting Manager", "RM ID"]
+
+OUT_COLS = ["as_of_date", "employee_code", "name", "role", "designation", "branch_name",
+            "status", "reason", "nudge_id", "priority", "push_title", "push_body",
+            "message", "render_source", "snapshot_json"]
+
+ROLE_MAP = {
+    "Frontline - Sales": "RM",
+    "Assistant Branch Sales Manager": "ABSM",
+    "Branch Sales Manager - DST": "BSM",
+    "Senior Branch Sales Manager - DST": "BSM",
+}
+
+COLS = {
+    "emp": "EMPLOYEE_CODE",
+    "name": "NAME",
+    "designation": "DESIGNATION",
+    "branch": "BRANCH_NAME",
+    "as_of": "AS_OF_DATE",
+    "month": "MONTH",
+    "start": "START_DATE",
+    "lwd": "LWD",
+    "resig": "RESIG_DATE",
+    "vintage": "VINTAGE",
+    "target": "DISB_TARGET",
+    "ach_pct": "TARGET_ACH_PERC",
+    "considered": "CONSIDERED_DISB_AMT",
+    "disb_total": "DISB_AMT",
+    "pl_direct": "PL_DIRECT_DISB_AMT",
+    "ubl_direct": "UBL_DIRECT_DISB_AMT",
+    "pl_conn": "PL_CONNECTOR_DISB_AMT",
+    "ubl_conn": "UBL_CONNECTOR_DISB_AMT",
+    "pl_dsa": "PL_DSA_DISB_AMT",
+    "ubl_dsa": "UBL_DSA_DISB_AMT",
+    "shakti_amt": "SHAKTI_AMT",
+    "shakti_inc": "SHAKTI_O2O_INCENTIVE",
+    "team_src": "TEAM_DISB_TARGET_ACH_PERC",
+    "team_disb": "TEAM_DISB_AMOUNT",
+    "capped_inc": "CAPPED_TOTAL_INCENTIVE",
+}
+
+REQUIRED = ["emp", "name", "designation", "as_of", "month", "vintage", "target", "ach_pct",
+            "considered", "disb_total", "pl_direct", "ubl_direct", "pl_conn", "ubl_conn",
+            "pl_dsa", "ubl_dsa", "shakti_amt", "shakti_inc", "team_src", "team_disb",
+            "capped_inc", "lwd", "resig"]
+
+THRESHOLDS = {
+    "shakti_gate_l": 5.0,
+    "shakti_min_vintage": 31,
+    "absm_dsa_gate_l": 12.0,
+    "bsm_floor_pct": 80.0,
+    "team_src_low": 20.0,
+    "team_src_full": 40.0,
+    "bsm_exempt_vintage": 60,
+    "rm_slab_pct": [100, 150, 200, 250, 300, 325],
+}
+# ----------------------------------------------------------------------
+
+
+def parse_args(cfg):
+    """CLI overrides on top of CONFIG -> dict"""
+    p = argparse.ArgumentParser()
+    p.add_argument("--input", default=cfg["input_path"])
+    p.add_argument("--output", default=cfg["output_dir"])
+    p.add_argument("--render-mode", default=cfg["render_mode"], choices=["both", "template", "llm"])
+    p.add_argument("--emp-master", default=cfg["emp_master_path"])
+    p.add_argument("--no-csm-digest", action="store_true")
+    a = p.parse_args()
+    return {**cfg, "input_path": a.input, "output_dir": a.output, "render_mode": a.render_mode,
+            "emp_master_path": a.emp_master, "enable_csm_digest": cfg["enable_csm_digest"] and not a.no_csm_digest}
+
+
+def load_hierarchy(cfg):
+    """Reads Emp_master.csv, returns BSM employee_code -> CSM employee_code + CSM name -> DataFrame|None (None if file absent, digest skipped)"""
+    path = cfg["emp_master_path"]
+    if not os.path.exists(path):
+        print(f"WARN: {path} not found — CSM digest skipped")
+        return None
+    em = pd.read_csv(path, low_memory=False)
+    missing = [c for c in EM_COLS if c not in em.columns]
+    if missing:
+        print(f"WARN: {path} missing columns {missing} — CSM digest skipped")
+        return None
+    em = em.rename(columns={"Employee Code": "emp_code", "Designation": "designation",
+                             "Reporting Manager": "mgr_name", "RM ID": "mgr_id"})
+    em["emp_code"] = em["emp_code"].astype(str).str.strip()
+    em["mgr_id"] = em["mgr_id"].astype(str).str.strip()
+    return em
+
+
+def load_data(cfg):
+    """Reads CSV/pickle, validates columns, keeps the latest AS_OF_DATE partition -> DataFrame"""
+    path = cfg["input_path"]
+    if not os.path.exists(path):
+        sys.exit(f"Input file not found: {path}")
+    df = pd.read_pickle(path) if path.endswith(".pkl") else pd.read_csv(path, low_memory=False)
+    if len(df) == 0:
+        sys.exit(f"Extract has 0 data rows — nothing to nudge ({path})")
+
+    missing = [COLS[k] for k in REQUIRED if COLS[k] not in df.columns]
+    if missing:
+        sys.exit(f"Missing required columns in {path}: {missing} — check the extract SQL")
+
+    as_of_all = pd.to_datetime(df[COLS["as_of"]], errors="coerce").dt.date
+    as_of = as_of_all.max()
+    if pd.isna(as_of):
+        sys.exit(f"No parseable AS_OF_DATE in {path}")
+    df = df[as_of_all == as_of]
+
+    before = len(df)
+    df = df.drop_duplicates(subset=COLS["emp"], keep="last")
+    if before != len(df):
+        print(f"WARN: dropped {before - len(df)} duplicate employee rows (kept last)")
+    print(f"Loaded {len(df)} employees from {path} | as_of {as_of}")
+    return df, as_of
+
+
+def to_num(x):
+    """Safe float conversion; blanks/NaN -> 0.0 -> float"""
+    try:
+        v = float(x)
+        return 0.0 if v != v else v
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def as_date(x):
+    """Parses a date-ish value; blank/unparseable -> None -> date|None"""
+    d = pd.to_datetime(x, errors="coerce")
+    return None if pd.isna(d) else d.date()
+
+
+def build_facts(row, run_date, month):
+    """Derives role, eligibility, gaps and every quoted number for one employee row -> dict"""
+    g = lambda k: row.get(COLS[k])   # looks up a raw extract value by its COLS alias
+    f = {
+        "emp": str(g("emp")),
+        "role": ROLE_MAP.get(str(g("designation")).strip()),
+        "first_name": (str(g("name")).strip().split()[0].title()
+                       if g("name") is not None and str(g("name")).strip() not in ("", "None", "nan")
+                       else "Hi"),
+        "branch": g("branch"),
+        "month_name": month,
+        "dom": run_date.day,
+    }
+
+    lwd, resig = as_date(g("lwd")), as_date(g("resig"))
+    f["left"] = bool((lwd is not None and lwd <= run_date) or
+                     (lwd is None and resig is not None and resig <= run_date))
+    f["notice"] = bool(not f["left"] and
+                       ((lwd is not None and lwd > run_date) or
+                        (resig is not None and resig > run_date)))
+
+    vintage = int(to_num(g("vintage")))
+    target = to_num(g("target"))        # DISB_TARGET is in lakhs
+    if f["role"] is not None and target <= 0:
+        raise ValueError(f"target missing/zero for employee {f['emp']}")
+
+    ach = to_num(g("ach_pct"))          # percentage points (54.0 = 54%)
+    team = to_num(g("team_src"))        # ratio (0.35 = 35%)
+
+    def lakh(key):
+        """Converts a raw rupee column to lakhs -> float"""
+        return to_num(g(key)) / 100000.0
+
+    plubl = lakh("pl_direct") + lakh("ubl_direct") + lakh("pl_conn") + lakh("ubl_conn")
+    dsa = lakh("pl_dsa") + lakh("ubl_dsa")
+    disb_total = lakh("disb_total")
+    considered = lakh("considered")
+
+    max_slab = THRESHOLDS["rm_slab_pct"][-1]
+    super_slab = ach >= max_slab   # already past the top (Super) slab — no further milestone to chase
+    next_slab = next((s for s in THRESHOLDS["rm_slab_pct"] if ach < s), max_slab)
+
+    # integer rupee fields rounded once; every gap below is gate - amount over these same integers,
+    # so it is exact by construction and can never drift from guardrails.GATE_PAIRS by a rupee
+    target_rs = round(target * 100000)
+    achieved_rs = round(considered * 100000)
+    plubl_rs = round(plubl * 100000)
+    team_disb_rs = round(lakh("team_disb") * 100000)
+    gate_80 = round(0.80 * target_rs)
+    gate_src40 = round(0.40 * target_rs)
+    gate_next = round(target_rs * next_slab / 100)
+
+    f.update({
+        "vintage": vintage,
+        "target_rs": target_rs,
+        "ach_pct": round(ach, 2),
+        "achieved_rs": achieved_rs,
+        "plubl_rs": plubl_rs,
+        "gap_5l_rs": max(0, round(THRESHOLDS["shakti_gate_l"] * 100000) - plubl_rs),
+        "gap_12l_rs": max(0, round(THRESHOLDS["absm_dsa_gate_l"] * 100000) - plubl_rs),
+        "dsa_rs": round(dsa * 100000),
+        "shakti_rs": round(to_num(g("shakti_amt"))),
+        "shakti_inc": to_num(g("shakti_inc")),
+        "team_src_pct": round(team * 100, 1),
+        "team_disb_rs": team_disb_rs,
+        "gap_src40_rs": max(0, gate_src40 - team_disb_rs),
+        "gap_80_rs": max(0, gate_80 - achieved_rs),
+        "next_slab_pct": next_slab,
+        "gap_next_rs": max(0, gate_next - achieved_rs),
+        "super_slab": super_slab,
+        "capped_inc": to_num(g("capped_inc")),
+        "inactive": bool(disb_total == 0 and considered == 0),
+    })
+    return f
+
+
+def evaluate(f):
+    """Applies the six rules in priority order, first hit wins -> (nudge_id|None, reason, priority|None)"""
+    T = THRESHOLDS
+    if f["role"] is None:
+        return None, "role_not_in_scope", None
+    if f["left"]:
+        return "suppressed", "left_company", 0
+    if f["notice"]:
+        return "suppressed", "notice_period", 0
+    if f["dom"] < 2:
+        return None, "day_1_no_nudges", None
+    if f["role"] == "RM":
+        if f["inactive"]:
+            return "rm_inactive", "no_plubl_this_month", 1
+        if f["vintage"] >= T["shakti_min_vintage"] and f["plubl_rs"] < T["shakti_gate_l"] * 100000:
+            return "rm_shakti_gate", "plubl_below_5l", 2
+        return "rm_progress", "slab_progress", 6
+    if f["role"] == "BSM":
+        if f["ach_pct"] < T["bsm_floor_pct"]:
+            return "bsm_below_80", "ach_below_80", 3
+        if f["vintage"] > T["bsm_exempt_vintage"] and f["team_src_pct"] < T["team_src_full"]:
+            return "bsm_docked", f"team_sourcing_{f['team_src_pct']}pct", 4
+        return "bsm_on_track", "all_conditions_met", 7
+    if f["role"] == "ABSM":
+        if f["dsa_rs"] > 0 and f["plubl_rs"] < T["absm_dsa_gate_l"] * 100000:
+            return "absm_dsa_gate", "dsa_active_dc_below_12l", 5
+        if f["dsa_rs"] == 0:
+            return "absm_progress", "no_dsa_business_yet", 8
+        return "absm_progress", "dsa_gate_clear_progress", 8
+    return None, "role_not_in_scope", None
+
+
+def bsm_digest_bucket(reason):
+    """Maps a BSM's evaluate() reason to one of the three CSM-digest buckets -> 'n_below80'|'n_docked'|'n_qualified'|'n_unclassified'"""
+    if reason == "ach_below_80":
+        return "n_below80"
+    if reason.startswith("team_sourcing_"):
+        return "n_docked"
+    if reason == "all_conditions_met":
+        return "n_qualified"
+    return "n_unclassified"   # bsm_0_60_exempt, suppressed, error, etc. — not one of the 3 scorecard conditions
+
+
+def build_csm_digests(bsm_results, hierarchy, month_name):
+    """Groups classified BSM rows under each CSM via Emp_master.csv -> list of digest fact dicts with per-BSM section lists (csm_emp, csm_name, counts, bsm lists)"""
+    if hierarchy is None or not bsm_results:
+        return []
+    bsm_df = pd.DataFrame(bsm_results)
+    mgr_desig = hierarchy.set_index("emp_code")["designation"]
+    merged = bsm_df.merge(hierarchy[["emp_code", "mgr_id", "mgr_name"]], left_on="emp", right_on="emp_code", how="inner")
+    merged["mgr_is_csm"] = merged["mgr_id"].astype(str).map(mgr_desig).astype(str).str.contains("Cluster Sales Manager", na=False)
+    merged = merged[merged["mgr_is_csm"]]
+
+    digests = []
+    for csm_id, grp in merged.groupby("mgr_id"):
+        if pd.isna(csm_id):
+            continue
+        names = grp["mgr_name"].dropna().astype(str).str.strip()
+        names = names[~names.isin(("", "nan", "None"))]
+        full_name = names.mode().iloc[0] if len(names) else None
+        grp_active = grp[grp["bucket"] != "n_unclassified"]
+        per_bucket = {b: grp_active[grp_active["bucket"] == b].to_dict("records")
+                      for b in ("n_below80", "n_docked", "n_qualified")}
+        digests.append({
+            "csm_emp": str(csm_id),
+            "csm_name": full_name,
+            "first_name": full_name.split()[0].title() if full_name else "Hi",
+            "month_name": month_name,
+            "n_below80": len(per_bucket["n_below80"]),
+            "n_docked": len(per_bucket["n_docked"]),
+            "n_qualified": len(per_bucket["n_qualified"]),
+            "n_unclassified": int((grp["bucket"] == "n_unclassified").sum()),
+            "n_total": len(grp_active),
+            "bsms_below80": per_bucket["n_below80"],
+            "bsms_docked": per_bucket["n_docked"],
+            "bsms_qualified": per_bucket["n_qualified"],
+        })
+    return digests
+
+
+def render_csm_digest(d):
+    """Renders push title, push body and three-section bulleted Arya message for a CSM's BSM-team digest -> (str, str, str)"""
+    n, m = d["first_name"], d["month_name"]
+    title = f"Your BSM team status for {m}"
+    body = f"{d['n_below80']} out of {d['n_total']} below 80%."
+    if d["n_docked"]:
+        body += f" {d['n_docked']} have team sourcing problem."
+
+    def section(header, rows, fmt):
+        """Builds one digest section as [header, bullet-list body] -> list[str]"""
+        return [header, "\n".join("- " + fmt(r) for r in rows)]
+
+    parts = [f"{n}, here is the status of your BSM team for {m}:"]
+    if d["n_below80"]:
+        parts.append(section(
+            f"Below 80% target ({d['n_below80']} of {d['n_total']}) · {m} incentive so far ₹0 each",
+            d["bsms_below80"],
+            lambda r: f"{r['bsm_name']} · {fmt_pct(r['ach_pct'])} · {fmt_lakh(r['gap_80_rs'])} gap"))
+    if d["n_docked"]:
+        parts.append(section(
+            f"Team sourcing under 40% ({d['n_docked']} of the above will get zero or 0.9x even if they cross 80%)",
+            d["bsms_docked"],
+            lambda r: f"{r['bsm_name']} · {fmt_pct(r['team_src_pct'])}"))
+    if d["n_qualified"]:
+        parts.append(section(
+            "On track · earning this month",
+            d["bsms_qualified"],
+            lambda r: f"{r['bsm_name']} · {fmt_pct(r['ach_pct'])} · team sourcing {fmt_pct(r['team_src_pct'])}"))
+    if d["n_unclassified"]:
+        parts.append(f"({d['n_unclassified']} not in a scorecard condition this month — exempt or no data.)")
+    parts.append("Follow up with your below-80% BSMs this week to help them get back on track.")
+    msg = "\n\n".join(p if isinstance(p, str) else "\n\n".join(p) for p in parts)
+    return title, body, msg
+
+
+def render(f, nudge_id):
+    """Renders push title, push body and full framework message for a nudge id -> (str, str, str); lakhs in copy, payouts exact"""
+    n, m = f["first_name"], f["month_name"]
+    ach, src = fmt_pct(f["ach_pct"]), fmt_pct(f["team_src_pct"])
+    inc = fmt_rs(f["capped_inc"])
+    zero = f["capped_inc"] == 0   # whether a "₹0 so far" line is allowed (only true if the incentive genuinely is 0)
+    progress = f"{fmt_lakh(f['achieved_rs'])} of {fmt_lakh(f['target_rs'])}"
+    tiles = lambda label: f"Target achieved: {ach} · {label}: {inc}"   # builds the fixed tile line shown at the top of every message
+    progress_title = f"You are at {ach} of your {m} target"   # shared title for every "on track, chasing a milestone" nudge
+
+    if nudge_id == "rm_inactive":
+        title = f"No PL/UBL case yet in {m}"
+        body = "No PL/UBL business this month. Every case adds to your target."
+        zero_line = f"Your {m} incentive is ₹0 so far. " if zero else ""
+        msg = "\n\n".join([
+            tiles(f"{m} incentive"),
+            f"{n}, you have not done a PL or UBL case in {m} yet. Every case counts towards your "
+            f"{fmt_lakh(f['target_rs'])} target.",
+            f"{zero_line}Start with the customers closest to disbursal — 2 cases this week put you back on track.",
+        ])
+        return title, body, msg
+
+    if nudge_id == "rm_shakti_gate":
+        title = "Cross ₹5 L to earn Shakti incentive"
+        body = f"You are at {ach} of target. Shakti pays after ₹5 L PL+UBL."
+        msg = "\n\n".join([
+            tiles(f"{m} incentive"),
+            f"{n}, you did {ach} of your {m} target ({progress}).",
+            f"Once you cross ₹5 L in PL + UBL, you will be eligible for Shakti incentive. "
+            f"You are at {fmt_lakh(f['plubl_rs'])}. You need {fmt_lakh(f['gap_5l_rs'])} more.",
+            "Do more PL or UBL cases this week. Target 2 to 3 disbursements to close the gap.",
+        ])
+        return title, body, msg
+
+    if nudge_id == "bsm_below_80":
+        if f["team_src_pct"] < THRESHOLDS["team_src_full"] and f["vintage"] > THRESHOLDS["bsm_exempt_vintage"]:
+            title = f"Two things needed to earn in {m}"
+            body = f"{ach} target and {src} team sourcing. Fix both."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, 2 conditions to unlock your {m} incentive:",
+                f"1. Cross 80% of target. You are at {ach} ({progress}). Gap: {fmt_lakh(f['gap_80_rs'])}.\n"
+                f"2. Team sourcing above 20%. Currently at {src}. Between 20 to 40% you earn 0.9x, "
+                f"above 40% you earn the full rate.",
+                "Both conditions must be met to start earning. Pushing your team members who have not done "
+                "any case yet is the fastest way. Their cases add to your total and lift your team sourcing % "
+                "at the same time.",
+            ])
+        else:
+            # vintage<=60 is sourcing-exempt by scorecard rule; vintage>60 with sourcing already >=40% has nothing to fix there either
+            title = f"Cross 80% to start earning in {m}"
+            body = f"You are at {ach} of target. Gap {fmt_lakh(f['gap_80_rs'])}."
+            sourcing_ok_line = (f"Team sourcing is at {src} — that part is fine.\n\n"
+                                 if f["vintage"] > THRESHOLDS["bsm_exempt_vintage"] else "")
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, you are at {ach} of your {m} target ({progress}). "
+                f"Cross 80% of target to start earning. Gap: {fmt_lakh(f['gap_80_rs'])}.",
+                f"{sourcing_ok_line}Focus on closing the cases closest to disbursal this week.",
+            ])
+        return title, body, msg
+
+    if nudge_id == "bsm_docked":
+        title = "Target done, but incentive reduced"
+        if f["team_src_pct"] < THRESHOLDS["team_src_low"]:
+            body = f"Team sourcing {src}. Below 20% pays nothing."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, you have crossed 80% of your {m} target ({ach}). Well done.",
+                f"Your team sourcing is at {src}, below the 20% floor, so incentive pays nothing yet. "
+                f"From 20 to 40% you earn 0.9x, above 40% the full rate.",
+                f"About {fmt_lakh(f['gap_src40_rs'])} more team business takes you past 40%. "
+                f"Push team members who have not done a case yet.",
+            ])
+        else:
+            body = f"Team sourcing {src}. You get only 0.9x of incentive."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive (0.9x)"),
+                f"{n}, you have crossed 80% of your {m} target ({ach}). Well done.",
+                f"Your team sourcing is at {src}, so you are earning at the 0.9x rate ({inc} for {m}). "
+                f"To get the full rate, team sourcing must cross 40%.",
+                f"About {fmt_lakh(f['gap_src40_rs'])} more team business takes you past 40%. "
+                f"Push team members who have not done a case yet.",
+            ])
+        return title, body, msg
+
+    if nudge_id == "absm_dsa_gate":
+        title = "DSA pay needs Direct+Conn ≥ ₹12 L"
+        body = f"You are at {fmt_lakh(f['plubl_rs'])}. {fmt_lakh(f['gap_12l_rs'])} more needed."
+        msg = "\n\n".join([
+            tiles(f"{m} incentive"),
+            f"{n}, you did {ach} of your {m} target ({progress}).",
+            f"Once your PL + UBL Direct + Connector crosses ₹12 L, DSA incentive will start paying. "
+            f"You are at {fmt_lakh(f['plubl_rs'])}. You need {fmt_lakh(f['gap_12l_rs'])} more.",
+            "Work on your Direct and Connector pipeline. Close the cases closest to disbursal this week.",
+        ])
+        return title, body, msg
+
+    if nudge_id == "rm_progress":
+        if f["super_slab"]:
+            title = progress_title
+            body = "You have crossed the Super Slab. Outstanding work."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, you did {ach} of your {m} target ({progress}). You have crossed the Super Slab — "
+                f"the top payout band.",
+                "Keep up the pace. Every extra case this month still adds to your incentive.",
+            ])
+            return title, body, msg
+        nxt = f["next_slab_pct"]
+        label = "100% of target" if nxt == 100 else f"the {nxt}% slab"
+        title = progress_title
+        body = f"Next milestone: {label}. Gap {fmt_lakh(f['gap_next_rs'])}."
+        gate_line = ("You are through the ₹5 L Shakti gate. " if f["plubl_rs"] >= 500000 else "")
+        msg = "\n\n".join([
+            tiles(f"{m} incentive"),
+            f"{n}, you did {ach} of your {m} target ({progress}). {gate_line}".rstrip(),
+            f"The next milestone is {label}. You need {fmt_lakh(f['gap_next_rs'])} more.",
+            "Keep pushing PL or UBL cases this week.",
+        ])
+        return title, body, msg
+
+    if nudge_id == "absm_progress":
+        if f["dsa_rs"] == 0 and f["gap_12l_rs"] > 0:
+            title = f"Start DSA business in {m}"
+            body = f"You are at {ach} of target. DSA pays after ₹12 L Direct+Connector."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, you have not started DSA business in {m} yet.",
+                f"DSA incentive unlocks once your PL + UBL Direct + Connector crosses ₹12 L. "
+                f"You are at {fmt_lakh(f['plubl_rs'])}. You need {fmt_lakh(f['gap_12l_rs'])} more.",
+                "Source one DSA case this week to get started.",
+            ])
+        elif f["dsa_rs"] == 0:
+            title = f"Your DSA gate is clear — start DSA business"
+            body = f"Direct+Connector at {fmt_lakh(f['plubl_rs'])}. No DSA case yet."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, your PL + UBL Direct + Connector is at {fmt_lakh(f['plubl_rs'])}, "
+                f"past the ₹12 L DSA gate, but you have no DSA business in {m} yet.",
+                "Every DSA case you source now earns from day one.",
+                "Source one DSA case this week to start earning on DSA.",
+            ])
+        else:
+            title = progress_title
+            body = f"DSA gate clear. Next slab at {f['next_slab_pct']}%."
+            msg = "\n\n".join([
+                tiles(f"{m} incentive"),
+                f"{n}, you did {ach} of your {m} target ({progress}). Your DSA gate is clear.",
+                f"The next slab unlocks at {f['next_slab_pct']}% of target. You need {fmt_lakh(f['gap_next_rs'])} more.",
+                "Keep pushing PL, UBL and DSA cases this week.",
+            ])
+        return title, body, msg
+
+    if nudge_id == "bsm_on_track":
+        title = f"You are on track in {m}"
+        body = f"{ach} of target. Team sourcing {src}."
+        msg = "\n\n".join([
+            tiles(f"{m} incentive"),
+            f"{n}, you did {ach} of your {m} target ({progress}). Team sourcing is at {src}. Well done.",
+            "You are meeting all the conditions to earn this month.",
+            "Keep the momentum — push your team on the cases closest to disbursal.",
+        ])
+        return title, body, msg
+
+    raise ValueError(f"no renderer for nudge {nudge_id}")
+
+
+LLM_SYSTEM = (
+    "You rewrite sales nudges for frontline staff at Piramal Finance. You receive a finished nudge "
+    "(push notification and full message) and rewrite ONLY its wording.\n\n"
+    "Rules:\n"
+    "- Rewrite every sentence in fresh words. Never return the input unchanged.\n"
+    "- Keep every number EXACTLY as written, character for character: rupee amounts (e.g. ₹1.23 L), "
+    "percentages (e.g. 28%), scorecard thresholds (80%, 40%, 20%), month names, and the employee's first name. "
+    "Never add, remove, recompute, or re-round any number.\n"
+    "- Keep the same structure: push title; push body; message opening with the tile line, then the greeting "
+    "line, then the status paragraph, then the rule/gate paragraph, then the action paragraph. For digests, "
+    "keep the three section headers, every bullet line, and the closing line.\n"
+    "- Keep the tile line at the top of the message unchanged. Preserve hedging qualifiers such as "
+    "'so far' exactly where they appear.\n"
+    "- Short sentences, numbers up front, one clear action at the end. No emojis. Keep product terms "
+    "(Shakti, PL+UBL, DSA, Direct+Connector, slab, BOMs) as-is. Do not add greetings, pleasantries, "
+    "or claims about what the company will pay beyond the text given. Do not invent or imply any app "
+    "interaction (tapping, selecting, clicking a name, drilling into details) unless that exact action "
+    "already appears in the text you were given.\n"
+    '- Reply with JSON only: {"push_title": "...", "push_body": "...", "message": "..."}'
+)
+
+
+def _llm_sign(*parts):
+    """Stable checkpoint key for a rendered nudge -> str"""
+    import hashlib
+    return hashlib.sha1("\x1f".join(str(p) for p in parts).encode()).hexdigest()
+
+
+def load_checkpoint(path):
+    """Reads the append-only LLM progress file -> dict sign -> (title, body, msg)"""
+    done = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                    done[rec["k"]] = (rec["t"], rec["b"], rec["m"])
+                except (json.JSONDecodeError, KeyError):
+                    continue
+    return done
+
+
+def append_checkpoint(path, key, out):
+    """Appends one completed rewrite to the progress file -> None"""
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"k": key, "t": out[0], "b": out[1], "m": out[2]}) + "\n")
+
+
+def llm_insights(locked, nudge_id, title, body, msg, cfg):
+    """Rewords one nudge via the Unified AI Gateway with retries, validating numbers and structure, falling back to the template -> (str, str, str, str|None error)"""
+    if not GATEWAY_LIBS:
+        return title, body, msg, "gateway libs not installed"
+    template = (title, body, msg)
+    payload = {
+        "model": cfg["llm_model"],
+        "messages": [
+            {"role": "system", "content": LLM_SYSTEM},
+            {"role": "user", "content": json.dumps({
+                "nudge_id": nudge_id, "month": locked.get("month_name"),
+                "first_name": locked.get("first_name"),
+                "locked_figures": {k: v for k, v in locked.items() if k != "first_name"},
+                "template": {"push_title": title, "push_body": body, "message": msg},
+                "instruction": "Rewrite every sentence in fresh words. Every number must stay identical."},
+                default=str)},
+        ],
+    }
+    for attempt in range(1 + cfg["llm_retries"]):
+        try:
+            creds = boto3.Session(profile_name=cfg["llm_aws_profile"]).get_credentials().get_frozen_credentials()
+            if creds is None:
+                raise RuntimeError("no AWS credentials for the LLM gateway")
+            body_json = json.dumps(payload)
+            req = AWSRequest(method="POST", url=cfg["llm_url"], data=body_json,
+                             headers={"Content-Type": "application/json", "x-project": cfg["llm_project"]})
+            SigV4Auth(creds, "execute-api", cfg["llm_region"]).add_auth(req)
+            r = requests.post(cfg["llm_url"], headers=dict(req.headers), data=body_json, timeout=cfg["llm_timeout_s"])
+            r.raise_for_status()
+            content = r.json()["choices"][0]["message"]["content"]
+            new = json.loads(content[content.find("{"):content.rfind("}") + 1])
+            out = (str(new["push_title"]), str(new["push_body"]), str(new["message"]))
+            guardrails.audit_display_figures(" ".join(out), locked, nudge_id)
+            guardrails.audit_llm_structure(out, template, locked, nudge_id)
+            return (*out, None)
+        except Exception as e:
+            if attempt < cfg["llm_retries"]:
+                retry_after = 0
+                resp = getattr(e, "response", None)
+                if resp is not None and resp.status_code == 429:
+                    retry_after = float(resp.headers.get("Retry-After", 0) or 0)
+                backoff = retry_after or cfg["llm_backoff_s"] * (2 ** attempt)
+                time.sleep(backoff + 0.5 * attempt)
+                continue
+            error = f"{type(e).__name__}: {str(e)[:180]}"
+            print(f"WARN: LLM render failed ({type(e).__name__}: {str(e)[:120]}) — template kept", flush=True)
+            return (*template, error)
+
+
+class LlmBatch:
+    """Runs rewrites across a thread pool with checkpoint resume and progress lines every N completions -> None"""
+
+    def __init__(self, cfg, run_dir):
+        """Loads the checkpoint and zeroes the run's counters -> None"""
+        self.cfg = cfg
+        self.path = os.path.join(cfg["output_dir"], ".llm_progress.jsonl")
+        self.done = load_checkpoint(self.path)
+        self.lock = threading.Lock()
+        self.n_total = 0
+        self.n_done = 0
+        self.n_llm = 0
+        self.n_fallback = 0
+        self.n_resumed = 0
+        self.t0 = time.time()
+
+    def submit(self, pool, locked, nudge_id, title, body, msg):
+        """Queues one nudge rewrite (or returns the checkpointed result immediately) -> Future"""
+        key = _llm_sign(nudge_id, title, body, msg)
+        with self.lock:
+            self.n_total += 1
+            cached = self.done.get(key)
+            if cached is not None:
+                self.n_resumed += 1
+        fut = pool.submit(lambda: (*cached, None)) if cached is not None else \
+            pool.submit(llm_insights, locked, nudge_id, title, body, msg, self.cfg)
+        fut._checkpoint_key = key
+        fut._resumed = cached is not None
+        return fut
+
+    def collect(self, fut, template):
+        """Records one finished rewrite, appends to the checkpoint -> (title, body, msg, error|None)"""
+        out = fut.result()
+        rewritten = out[:3]
+        with self.lock:
+            if not fut._resumed:
+                append_checkpoint(self.path, fut._checkpoint_key, rewritten)
+                self.done[fut._checkpoint_key] = rewritten
+                if rewritten == template:
+                    self.n_fallback += 1
+                else:
+                    self.n_llm += 1
+            self.n_done += 1
+            if self.n_done % 50 == 0 or self.n_done == self.n_total:
+                rate = self.n_done / max(time.time() - self.t0, 1)
+                left = max(self.n_total - self.n_done, 0)
+                print(f"  llm {self.n_done}/{self.n_total} | rewritten {self.n_llm} | fallback {self.n_fallback} "
+                      f"| resumed {self.n_resumed} | {rate:.1f}/s | ~{left / max(rate, 0.01) / 60:.1f} min left",
+                      flush=True)
+        return out
+
+
+def main():
+    """Runs load -> evaluate -> render -> write outputs, one row per employee -> None"""
+    cfg = parse_args(CONFIG)
+    df, run_date = load_data(cfg)
+    run_date_str = run_date.isoformat()
+    month_label = df[COLS["month"]].astype(str).str.strip().mode().iloc[0]
+
+    rows = []
+    bsm_results = []
+    llm_jobs = []
+    for _, row in df.iterrows():
+        base = {
+            "as_of_date": run_date_str,
+            "employee_code": str(row.get(COLS["emp"], "")),
+            "name": row.get(COLS["name"]),
+            "designation": row.get(COLS["designation"]),
+            "branch_name": row.get(COLS["branch"]),
+        }
+        rec = {"role": None, "status": "error", "reason": "", "nudge_id": None,
+               "priority": None, "push_title": None, "push_body": None, "message": None}
+        snapshot = {}
+        try:
+            f = build_facts(row, run_date, month_label)
+            rec["role"] = f["role"]
+            nudge_id, reason, priority = evaluate(f)
+            rec["reason"] = reason
+            if nudge_id is None:
+                rec["status"] = "no_rule"
+            elif nudge_id == "suppressed":
+                rec["status"] = "suppressed"
+            else:
+                locked = guardrails.run_guardrails(f, nudge_id)
+                rec["status"] = "nudge"
+                rec["nudge_id"] = nudge_id
+                rec["priority"] = priority
+                rec["push_title"], rec["push_body"], rec["message"] = render(f, nudge_id)
+                guardrails.audit_display_figures(
+                    " ".join((rec["push_title"], rec["push_body"], rec["message"])), locked, nudge_id)
+                llm_jobs.append((len(rows), locked, nudge_id))   # len(rows) is this row's future index: rows.append() below is the next and only append this iteration
+            snapshot = {k: v for k, v in f.items() if k not in ("first_name", "branch", "month_name")}
+            if f["role"] == "BSM":
+                bsm_results.append({"emp": f["emp"], "bsm_name": str(base["name"]).strip().title(),
+                                     "bucket": bsm_digest_bucket(reason),
+                                     "ach_pct": f["ach_pct"], "gap_80_rs": f["gap_80_rs"],
+                                     "team_src_pct": f["team_src_pct"]})
+        except Exception as e:
+            rec["status"] = "error"
+            rec["reason"] = f"{type(e).__name__}: {e}"
+            if ROLE_MAP.get(str(row.get(COLS["designation"])).strip()) == "BSM":
+                bsm_results.append({"emp": base["employee_code"], "bsm_name": str(base["name"]).strip().title(),
+                                     "bucket": "n_unclassified",
+                                     "ach_pct": 0.0, "gap_80_rs": 0, "team_src_pct": 0.0})
+        rows.append({**base, **rec, "snapshot_json": json.dumps(snapshot, default=str)})
+
+    if cfg["enable_csm_digest"]:
+        hierarchy = load_hierarchy(cfg)
+        digests = build_csm_digests(bsm_results, hierarchy, month_label)
+        for d in digests:
+            rec = {"as_of_date": run_date_str, "employee_code": d["csm_emp"], "name": d["csm_name"],
+                   "role": "CSM", "designation": "Cluster Sales Manager", "branch_name": None,
+                   "status": "error", "reason": "", "nudge_id": None, "priority": None,
+                   "push_title": None, "push_body": None, "message": None}
+            try:
+                if run_date.day < 2:
+                    rec["status"] = "no_rule"
+                    rec["reason"] = "day_1_no_nudges"
+                else:
+                    locked = guardrails.run_digest_guardrails(d)
+                    rec["status"] = "nudge"
+                    rec["nudge_id"] = "csm_bsm_digest"
+                    rec["priority"] = 6
+                    rec["reason"] = "bsm_team_digest"
+                    rec["push_title"], rec["push_body"], rec["message"] = render_csm_digest(d)
+                    guardrails.audit_display_figures(
+                        " ".join((rec["push_title"], rec["push_body"], rec["message"])), locked, "csm_bsm_digest")
+                    llm_jobs.append((len(rows), locked, "csm_bsm_digest"))   # same future-index invariant as the main loop above
+                snapshot = {k: v for k, v in d.items() if k not in ("first_name", "month_name")}
+            except Exception as e:
+                rec["status"] = "error"
+                rec["reason"] = f"{type(e).__name__}: {e}"
+                snapshot = {}
+            rows.append({**rec, "snapshot_json": json.dumps(snapshot, default=str)})
+
+    for r in rows:
+        r["render_source"] = "template" if r.get("status") == "nudge" else None
+    failures = []
+    llm_stats = None
+
+    template_out = pd.DataFrame(rows, columns=OUT_COLS)
+    run_ts = datetime.now().strftime("%Y%m%d-%H%M")
+    day_dir = os.path.join(cfg["output_dir"], run_date_str)
+
+    if cfg["render_mode"] in ("template", "both"):
+        audit_and_abort(template_out)
+        write_outputs(template_out, day_dir, run_date_str, run_ts, cfg, "template", None)
+
+    if cfg["render_mode"] in ("llm", "both") and llm_jobs:
+        os.makedirs(day_dir, exist_ok=True)
+        batch = LlmBatch(cfg, day_dir)
+        print(f"\nLLM pass: {len(llm_jobs)} nudges, {cfg['llm_workers']} workers, "
+              f"{len(batch.done)} checkpointed rewrites from earlier runs", flush=True)
+        with ThreadPoolExecutor(max_workers=cfg["llm_workers"]) as pool:
+            futures = []
+            for row_idx, locked, nudge_id in llm_jobs:
+                tpl = (rows[row_idx]["push_title"], rows[row_idx]["push_body"], rows[row_idx]["message"])
+                futures.append((row_idx, tpl, batch.submit(pool, locked, nudge_id, *tpl)))
+            for row_idx, tpl, fut in futures:
+                title, body, msg, error = batch.collect(fut, tpl)
+                if (title, body, msg) != tpl:
+                    rows[row_idx]["push_title"], rows[row_idx]["push_body"], rows[row_idx]["message"] = title, body, msg
+                    rows[row_idx]["render_source"] = "llm"
+                else:
+                    rows[row_idx]["render_source"] = "llm_fallback"
+                    failures.append({"employee_code": rows[row_idx]["employee_code"],
+                                     "name": rows[row_idx]["name"],
+                                     "nudge_id": rows[row_idx]["nudge_id"],
+                                     "error": error})
+        llm_stats = {"rewritten": batch.n_llm, "fallback": batch.n_fallback,
+                     "resumed": batch.n_resumed,
+                     "elapsed_min": (time.time() - batch.t0) / 60}
+        print(f"LLM pass done: rewritten {batch.n_llm} | fallback {batch.n_fallback} | "
+              f"resumed {batch.n_resumed} | elapsed {llm_stats['elapsed_min']:.1f} min", flush=True)
+        llm_out = pd.DataFrame(rows, columns=OUT_COLS)
+        audit_and_abort(llm_out)
+        write_outputs(llm_out, day_dir, run_date_str, run_ts, cfg, "llm", llm_stats, failures)
+
+    elif cfg["render_mode"] == "llm":
+        print("WARN: render_mode=llm but no nudge rows to reword — nothing written to output/llm")
+
+
+def audit_and_abort(out):
+    """Runs both money audits over a result frame; exits without writing if any row fails -> None"""
+    print(f"\nBuilt {len(out)} rows")
+    print(out["status"].value_counts().to_string())
+    for nudge_id, count in out[out["status"] == "nudge"]["nudge_id"].value_counts().items():
+        print(f"  nudge {nudge_id}: {count}")
+
+    nudge_rows = out[(out["status"] == "nudge") & (out["nudge_id"] != "csm_bsm_digest")]
+    pairs = [(json.loads(r.snapshot_json), r.nudge_id) for r in nudge_rows.itertuples()]
+    n_checked, n_failed, fails = guardrails.audit_batch(pairs)
+    print(f"Guardrail audit: {n_checked} nudge rows checked, {n_failed} failed gate math")
+    for msg in fails[:10]:
+        print(f"  {msg}")
+
+    digest_rows = out[out["nudge_id"] == "csm_bsm_digest"]
+    digest_fails = []
+    for r in digest_rows.itertuples():
+        try:
+            guardrails.audit_all(json.loads(r.snapshot_json))
+        except ValueError as e:
+            digest_fails.append(str(e))
+    print(f"Guardrail audit: {len(digest_rows)} CSM digest rows checked, {len(digest_fails)} failed bucket-sum math")
+    for msg in digest_fails[:10]:
+        print(f"  {msg}")
+
+    if n_failed or digest_fails:
+        sys.exit(f"ABORT: {n_failed + len(digest_fails)} rows failed the money audit — no output written")
+
+
+def write_outputs(out, folder, run_date_str, run_ts, cfg, mode, llm_stats, failures=None):
+    """Writes one date folder's CSV + XLSX (+ llm failure log) -> None"""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, mode)
+    csv_df = out.drop(columns=["snapshot_json"])
+    csv_df.to_csv(f"{path}.csv", index=False, encoding="utf-8-sig")   # BOM so Excel reads ₹/· as UTF-8 instead of guessing ANSI
+    write_xlsx(out, f"{path}.xlsx", run_date_str, run_ts, cfg, mode, llm_stats)
+    if failures:
+        pd.DataFrame(failures).to_csv(os.path.join(folder, "llm_failures.csv"), index=False, encoding="utf-8-sig")
+        print(f"  {len(failures)} LLM fallbacks logged -> llm_failures.csv")
+    print(f"\nWrote {len(out)} rows ({mode}) -> {path}.csv / .xlsx")
+
+
+STATUS_LEGEND = [
+    ("nudge", "A message was sent to this employee."),
+    ("suppressed", "No message — the employee left the company or is serving notice."),
+    ("no_rule", "No message — day 1 of the month, or the role is out of scope."),
+    ("error", "No message — a data problem stopped this row. Investigate."),
+]
+REASON_EXPLAIN = {
+    "left_company": "Left the company — no nudge",
+    "notice_period": "Serving notice — no nudge",
+    "day_1_no_nudges": "Day 1 of the month — nudges start on day 2",
+    "role_not_in_scope": "Role outside RM/ABSM/BSM/CSM scope",
+}
+NUDGE_EXPLAIN = {
+    "rm_inactive": "No PL/UBL case yet — nudge to start",
+    "rm_shakti_gate": "Shakti business stuck below the ₹5 L gate — nudge to cross it",
+    "rm_progress": "On track — nudge to the next slab",
+    "bsm_below_80": "Below 80% of target — nudge to cross the activation floor",
+    "bsm_docked": "80% crossed but team sourcing short — nudge to fix sourcing",
+    "bsm_on_track": "All conditions met — keep-momentum nudge",
+    "absm_dsa_gate": "DSA business on but Direct+Connector below ₹12 L — nudge to cross",
+    "absm_progress": "No DSA business yet — nudge to start DSA",
+    "csm_bsm_digest": "Team digest of BSM status",
+}
+
+
+def _explain(status, reason, nudge_id):
+    """Plain-English one-liner explaining a row's outcome -> str"""
+    if status == "nudge":
+        return NUDGE_EXPLAIN.get(nudge_id, "Nudge sent")
+    if reason in REASON_EXPLAIN:
+        return REASON_EXPLAIN[reason]
+    if status == "error":
+        return f"Error: {reason}"
+    return str(reason)
+
+
+def write_xlsx(out, path, run_date_str, run_ts, cfg, mode, llm_stats):
+    """Writes the reviewer workbook: explained summary sheet and a filterable full-data sheet with the numbers -> None"""
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        print("WARN: openpyxl not installed — XLSX skipped")
+        return
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+    ws.append(["Branch Analytics — PL nudge output"])
+    ws["A1"].font = Font(bold=True, size=14)
+    ws.append(["As of (data)", run_date_str])
+    ws.append(["Run at", datetime.strptime(run_ts, "%Y%m%d-%H%M").strftime("%d %b %Y, %H:%M")])
+    ws.append(["Mode", mode])
+    ws.append(["Input", os.path.basename(cfg["input_path"])])
+    ws.append(["Rows", len(out)])
+    if llm_stats:
+        ws.append(["LLM rewritten", llm_stats["rewritten"]])
+        ws.append(["LLM fallback to template", llm_stats["fallback"]])
+        ws.append(["LLM elapsed (min)", round(llm_stats["elapsed_min"], 1)])
+    ws.append([])
+    ws.append(["Status", "Count", "What it means"])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    legend = dict(STATUS_LEGEND)
+    for k, v in out["status"].value_counts().items():
+        ws.append([k, int(v), legend.get(k, "")])
+    ws.append([])
+    ws.append(["Nudge", "Count", "What it does"])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+    for k, v in out[out["status"] == "nudge"]["nudge_id"].value_counts().items():
+        ws.append([k, int(v), NUDGE_EXPLAIN.get(k, "")])
+    reasons = out[out["status"] != "nudge"]["reason"].value_counts()
+    if len(reasons):
+        ws.append([])
+        ws.append(["Why not nudged", "Count", "What it means"])
+        for c in ws[ws.max_row]:
+            c.font = Font(bold=True)
+        for k, v in reasons.items():
+            ws.append([k, int(v), REASON_EXPLAIN.get(k, str(k))])
+    ws.column_dimensions["A"].width = 30
+    ws.column_dimensions["B"].width = 14
+    ws.column_dimensions["C"].width = 70
+
+    wd = wb.create_sheet("Full data")
+    cols = ["as_of_date", "employee_code", "name", "role", "designation", "branch_name",
+            "status", "status_explain", "reason", "nudge_id", "priority", "render_source",
+            "target_rs", "achieved_rs", "ach_pct", "gap_to_gate_rs", "capped_inc",
+            "push_title", "push_body", "message"]
+    wd.append(cols)
+    for c in wd[1]:
+        c.font = Font(bold=True)
+    wrap = Alignment(wrap_text=True, vertical="top")
+    for r in out.itertuples(index=False):
+        s = json.loads(r.snapshot_json) if r.snapshot_json else {}
+        vals = {
+            "as_of_date": r.as_of_date, "employee_code": r.employee_code, "name": r.name,
+            "role": r.role, "designation": r.designation, "branch_name": r.branch_name,
+            "status": r.status, "status_explain": _explain(r.status, r.reason, r.nudge_id),
+            "reason": r.reason, "nudge_id": r.nudge_id, "priority": r.priority,
+            "render_source": getattr(r, "render_source", None),
+            "target_rs": s.get("target_rs"), "achieved_rs": s.get("achieved_rs"),
+            "ach_pct": s.get("ach_pct"),
+            "gap_to_gate_rs": s.get("gap_next_rs") or s.get("gap_80_rs") or s.get("gap_12l_rs") or s.get("gap_5l_rs"),
+            "capped_inc": s.get("capped_inc"),
+            "push_title": r.push_title, "push_body": r.push_body, "message": r.message,
+        }
+        wd.append(["—" if (v is None or (isinstance(v, float) and v != v)) else v for v in (vals[c] for c in cols)])
+    widths = {"push_title": 35, "push_body": 45, "message": 90, "reason": 22, "name": 24,
+              "branch_name": 22, "designation": 26, "status_explain": 46}
+    for i, c in enumerate(cols, 1):
+        wd.column_dimensions[get_column_letter(i)].width = widths.get(c, 13)
+    text_cols = {"push_title", "push_body", "message", "status_explain"}
+    for row in wd.iter_rows(min_row=2):
+        for c in row:
+            if cols[c.column - 1] in text_cols:
+                c.alignment = wrap
+    wd.freeze_panes = "A2"
+    wd.auto_filter.ref = wd.dimensions
+    wb.save(path)
+
+
+if __name__ == "__main__":
+    main()
