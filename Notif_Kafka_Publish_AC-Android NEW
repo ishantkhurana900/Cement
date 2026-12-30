@@ -1,3 +1,9 @@
+### ======================================================================
+### TODO - ADD THESE BEFORE RUNNING THIS JOB
+###   1. PUSH_LOG_NOTIFICATION_CATEGORY : dummy value now, add the real category
+###   2. DEEPLINK_PATH : dummy value now, add the real static path
+###      (keep {notification_id} where the notification ID should go)
+### ======================================================================
 ### PostgreSQL to Kafka pipeline - Modified with filters:
 ### 1. CREATED_TIMESTAMP = today
 ### 2. NOTIFICATION_SUBCATEGORY = 'DISBURSEMENT'
@@ -13,11 +19,16 @@ from pyspark.sql import SparkSession
 import warnings
 warnings.filterwarnings("ignore")
 import uuid
+import urllib.parse
 import json
 import boto3
 from datetime import datetime
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
+# [PUSH LOG] Spark types for the log DataFrame
+from pyspark.sql.types import (
+    StructType, StructField, StringType, IntegerType, LongType, TimestampType
+)
 
 # Get command line arguments
 args = getResolvedOptions(sys.argv, ["JOB_NAME", 'env'])
@@ -67,6 +78,59 @@ KAFKA_CONFIG = {
 }
 
 KAFKA_TOPIC = 'COMMUNICATION_REQUESTS'
+
+# Deeplink opened when the user taps the notification.
+# {notification_id} is replaced per row with that row's NOTIFICATION_ID.
+DEEPLINK_PATH = "/TODO_ADD_DEEPLINK/{notification_id}"   # TODO: add the real static part, keep {notification_id}
+
+
+def build_deeplink(notification_id):
+    return DEEPLINK_PATH.replace(
+        "{notification_id}", urllib.parse.quote(notification_id or "", safe="")
+    )
+
+
+# ============================================================
+# [PUSH LOG] Config
+# ============================================================
+PUSH_LOG_TABLE = "analytics_central.notification_push_logs"
+PUSH_LOG_NOTIFICATION_CATEGORY = "TODO_ADD_CATEGORY"   # TODO: add the real category
+JOB_NAME = args["JOB_NAME"]
+# JOB_RUN_ID is passed by Glue automatically; read it without re-declaring it
+JOB_RUN_ID = sys.argv[sys.argv.index("--JOB_RUN_ID") + 1] if "--JOB_RUN_ID" in sys.argv else None
+
+PUSH_LOG_SCHEMA = StructType([
+    StructField("notification_id", StringType(), False),
+    StructField("source_notification_id", StringType(), True),
+    StructField("notification_sr_number", StringType(), True),
+    StructField("request_id", StringType(), True),
+    StructField("inner_request_id", StringType(), True),
+    StructField("communication_id", StringType(), True),
+    StructField("batch_id", StringType(), True),
+    StructField("emp_code", StringType(), False),
+    StructField("user_id", StringType(), True),
+    StructField("source", StringType(), True),
+    StructField("app_id", StringType(), True),
+    StructField("app_name", StringType(), True),
+    StructField("platform", StringType(), True),
+    StructField("notification_category", StringType(), True),
+    StructField("notification_subcategory", StringType(), True),
+    StructField("title", StringType(), True),
+    StructField("template_name", StringType(), True),
+    StructField("body", StringType(), True),        # -> JSONB
+    StructField("payload", StringType(), True),     # -> JSONB
+    StructField("kafka_topic", StringType(), True),
+    StructField("kafka_partition", IntegerType(), True),
+    StructField("kafka_offset", LongType(), True),
+    StructField("publish_status", StringType(), False),
+    StructField("error_message", StringType(), True),
+    StructField("glue_job_name", StringType(), True),
+    StructField("glue_job_run_id", StringType(), True),
+    StructField("source_created_at", TimestampType(), True),
+    StructField("published_at", TimestampType(), True),
+    StructField("read_status", StringType(), True),
+    StructField("read_at", TimestampType(), True),
+])
 
 # ============================================================
 # CHANGE 3: Employee code allowlist — add/remove codes here
@@ -212,7 +276,8 @@ def create_kafka_message(row_dict, batch_request_id):
                 "deviceId": None,
                 "message": {
                     "data": {
-                        "notificationId": notification_id
+                        "notificationId": notification_id,
+                        "deeplinkPath": build_deeplink(notification_id)
                     },
                     "notification": {
                         "title": notification_title,
@@ -236,6 +301,81 @@ def create_kafka_message(row_dict, batch_request_id):
     }
 
     return message
+
+
+# ============================================================
+# [PUSH LOG] Helpers
+# ============================================================
+def _s(v):
+    return None if v is None else str(v)
+
+
+def build_push_log_row(record, message, batch_id, status,
+                       partition=None, offset=None, published_at=None, error=None):
+    """
+    Build one log row (tuple in PUSH_LOG_SCHEMA order).
+    All IDs / app fields are read from the Kafka message that was actually sent.
+    notification_id = <EMP_CODE>_<uuid4>, unique per event.
+    """
+    emp_code = str(record.get('EMP_CODE', '')).strip()
+    message = message or {}
+    app_req = (message.get("appNotificationRequests") or [{}])[0]
+    notif = (app_req.get("message") or {}).get("notification") or {}
+    app_id = app_req.get("appId")
+    platform = None
+    if app_id:
+        platform = "ANDROID" if ":android:" in app_id else ("IOS" if ":ios:" in app_id else None)
+
+    return (
+        f"{emp_code}_{uuid.uuid4()}",                    # notification_id
+        _s(record.get('NOTIFICATION_ID')),               # source_notification_id
+        _s(record.get('NOTIFICATION_SR_NUMBER')),
+        message.get("requestId"),                        # top-level requestId
+        app_req.get("requestId"),                        # inner requestId
+        app_req.get("communicationId"),
+        batch_id,
+        emp_code,
+        app_req.get("userId", emp_code),
+        app_req.get("source"),
+        app_id,
+        app_req.get("appName"),
+        platform,
+        PUSH_LOG_NOTIFICATION_CATEGORY,
+        _s(record.get('NOTIFICATION_SUBCATEGORY')),
+        notif.get("title", record.get('NOTIFICATION_TITLE')),
+        notif.get("templateName"),
+        json.dumps(notif["body"]) if "body" in notif else None,
+        json.dumps(message) if message else None,
+        KAFKA_TOPIC,
+        partition,
+        offset,
+        status,
+        str(error)[:2000] if error else None,
+        JOB_NAME,
+        JOB_RUN_ID,
+        record.get('CREATED_TIMESTAMP'),
+        published_at,
+        "UNREAD" if status == "SUCCESS" else None,
+        None,
+    )
+
+
+def write_push_logs(log_rows):
+    """Append log rows to Postgres. Never fails the job — Kafka sends already happened."""
+    if not log_rows:
+        print("[PUSH LOG] No rows to write.")
+        return
+    try:
+        print(f"[PUSH LOG] Writing {len(log_rows)} rows to {PUSH_LOG_TABLE}...")
+        spark.createDataFrame(log_rows, PUSH_LOG_SCHEMA).write.jdbc(
+            url=jdbc_url_write,
+            table=PUSH_LOG_TABLE,
+            mode="append",
+            properties=connection_properties
+        )
+        print("[PUSH LOG] Rows written successfully.")
+    except Exception as e:
+        print(f"[PUSH LOG] WARNING - Failed to write push logs: {str(e)}")
 
 
 def publish_to_kafka(records, batch_size=100):
@@ -268,6 +408,9 @@ def publish_to_kafka(records, batch_size=100):
         print("No records to publish after allowlist filtering. Exiting publish step.")
         return stats
 
+    push_log_rows = []          # [PUSH LOG]
+    batch_request_id = None     # [PUSH LOG] defined up-front so finally can use it
+
     try:
         # Create Kafka producer
         print(f"Connecting to Kafka broker: {KAFKA_CONFIG['bootstrap_servers']}")
@@ -281,6 +424,7 @@ def publish_to_kafka(records, batch_size=100):
 
         # Publish each record
         for idx, record in enumerate(records):
+            message = None  # [PUSH LOG]
             try:
                 # Create message with UUIDs
                 message = create_kafka_message(record, batch_request_id)
@@ -293,6 +437,14 @@ def publish_to_kafka(records, batch_size=100):
 
                 stats['published_successfully'] += 1
 
+                # [PUSH LOG] record successful send
+                push_log_rows.append(build_push_log_row(
+                    record, message, batch_request_id, "SUCCESS",
+                    partition=record_metadata.partition,
+                    offset=record_metadata.offset,
+                    published_at=datetime.utcnow()
+                ))
+
                 # Log progress every batch_size records
                 if (idx + 1) % batch_size == 0:
                     print(f"Published {idx + 1}/{stats['total_records']} records...")
@@ -302,6 +454,15 @@ def publish_to_kafka(records, batch_size=100):
                 error_msg = f"Failed to publish record {idx} (EMP_CODE={record.get('EMP_CODE', 'N/A')}): {str(e)}"
                 print(error_msg)
                 stats['errors'].append(error_msg)
+
+                # [PUSH LOG] record failed send
+                try:
+                    push_log_rows.append(build_push_log_row(
+                        record, message, batch_request_id, "FAILED", error=e
+                    ))
+                except Exception as log_e:
+                    print(f"[PUSH LOG] WARNING - Could not build log row for record {idx}: {log_e}")
+
                 # Continue processing even if individual records fail
                 continue
 
@@ -328,6 +489,9 @@ def publish_to_kafka(records, batch_size=100):
             producer.flush()
             producer.close()
             print("Kafka connection closed.")
+
+        # [PUSH LOG] write every attempted event to Postgres
+        write_push_logs(push_log_rows)
 
     return stats
 
