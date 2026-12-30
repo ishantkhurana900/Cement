@@ -1,3 +1,8 @@
+### ======================================================================
+### TODO - ADD THIS BEFORE RUNNING THIS JOB
+###   1. DEEPLINK_PATH : dummy value now, add the real static path
+###      (keep {notification_id} where the notification ID should go)
+### ======================================================================
 ### PostgreSQL to Kafka pipeline - Modified with filters:
 ### 1. CREATED_TIMESTAMP = today
 ### 2. NOTIFICATION_SUBCATEGORY = 'DISBURSEMENT'
@@ -16,6 +21,7 @@ from pyspark.sql import SparkSession
 import warnings
 warnings.filterwarnings("ignore")
 import uuid
+import urllib.parse
 import json
 import boto3
 from datetime import datetime
@@ -74,6 +80,17 @@ KAFKA_CONFIG = {
 }
 
 KAFKA_TOPIC = 'COMMUNICATION_REQUESTS'
+
+# Deeplink opened when the user taps the notification.
+# {notification_id} is replaced per row with that row's NOTIFICATION_ID.
+DEEPLINK_PATH = "/TODO_ADD_DEEPLINK/{notification_id}"   # TODO: add the real static part, keep {notification_id}
+
+
+def build_deeplink(notification_id):
+    return DEEPLINK_PATH.replace(
+        "{notification_id}", urllib.parse.quote(notification_id or "", safe="")
+    )
+
 
 
 # ============================================================
@@ -268,7 +285,8 @@ def create_kafka_message(row_dict, batch_request_id):
                 "deviceId": None,
                 "message": {
                     "data": {
-                        "notificationId": notification_id
+                        "notificationId": notification_id,
+                        "deeplinkPath": build_deeplink(notification_id)
                     },
                     "notification": {
                         "title": notification_title,
