@@ -1,0 +1,1285 @@
+Problem Statement
+
+Any update in the data and important information, users for not yet notified on the app/device having Analytics Central App.
+
+Functional Requirement
+
+Push notifications for any new notification in DB, to be sent to the users.
+
+Non-Functional Requirement
+
+Security : For internal service communication, auth token will be used
+
+Extensibility : Can easily onboard new notification to be sent
+
+Leverages existing assets / services : app-notification-service is being used for sending notification to user application
+
+Mocks Screenshot
+
+
+
+Architecture Diagram
+
+ 
+
+
+
+
+FLOW 1 : REGISTRATION (App Installation/Login)
+
+FLOW 2: DE-REGISTRATION (App Uninstallation/Logout)
+
+ 
+
+
+
+FLOW 3: SCHEDULED NOTIFICATION SENDING
+
+
+
+
+Overall Architecture:
+
+
+Notifications Apis Non-Functional Requirement (Mandatory)
+
+API
+
+Peak TPS
+
+MoM Growth on TPS
+
+95 Percentile latency
+
+MoM Growth on latency
+
+ALL NOTIFICATIONS SHOULD HAVE A DETAILED CHANGES
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/acos/notifications
+
+ 
+
+ 
+
+ 
+
+ 
+
+PUT /api/v1/acos/notifications
+payLoad:
+{
+  "status": “String“
+    "notificationId": "Integer"
+  
+}
+
+ 
+
+ 
+
+ 
+
+ 
+
+GET /api/v1/acos/notifications/XXXXX
+XXXX --- Notification Id
+
+ 
+
+ 
+
+ 
+
+ 
+
+POST /api/v1/acos/notifications/amcDataRead
+
+
+
+
+
+
+
+
+
+
+
+
+ [LLD]Sequence Diagram
+
+1. Get Unread Notifications API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title "Unread Notifications" System - API Flow
+
+' Participants
+participant "User" as User
+participant "Frontend (ACW)" as Frontend  
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Admin Service" as AdminService
+participant "Analytics Central\nOrchestration Service" as AnalyticsService
+participant "BIU-Incentive Service" as BIUIncentive
+participant "Postgres DB" as Postgres
+
+== Flow: Get Unread Notifications ==
+
+User -> Frontend: Open "Notifications" Section
+Frontend -> Gateway: GET /api/v1/analytics-central-orchestration-service/notifications/unread\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature,\nexpiration, issuer
+AuthFilter --> Gateway: Authenticated
+Gateway -> AnalyticsService: GET /analytics-central-orchestration-service/notifications/unread\n(userId from token)
+AnalyticsService -> AdminService: GET /admin-service/profile/{userId}
+AdminService --> AnalyticsService: { userId:…, empId:… }
+note right of AnalyticsService: extract empId from profile
+AnalyticsService -> BIUIncentive: GET /biu-incentive/api/notifications/unread/{employeeId}
+BIUIncentive -> Postgres: SELECT * FROM get_unread_notifications(empId);
+Postgres --> BIUIncentive: unreadNotificationRows
+BIUIncentive --> AnalyticsService: return mapped notification data
+AnalyticsService -> AnalyticsService: Map to NotificationResponse DTO
+AnalyticsService --> Gateway: 200 OK\n{ "notifications":[…], "unreadCount": X }
+Gateway --> Frontend: 200 OK payload
+Frontend --> User: Render Unread Notifications
+
+@enduml
+
+
+Frontend → Gateway: GET request with JWT token (no employeeId in path from FE)
+
+Auth Filter: Validates JWT and extracts userId
+
+ACOS → Admin Service: Fetches user profile to get empId from userId
+
+ACOS → BIU Service: Calls BIU with employeeId: GET /biu-incentive/api/notifications/unread/{employeeId}
+
+BIU → Postgres: Executes stored procedure/function: get_unread_notifications(empId)
+
+Response Chain: Postgres → BIU → ACOS → Gateway → Frontend
+
+Data Mapping: ACOS maps the BIU response to its own DTO structure
+
+
+
+
+
+1. GET All Notifications API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title Get All Notifications - API Flow
+
+participant "User" as User
+participant "Frontend (ACW)" as Frontend
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Redis Cache" as Redis
+participant "Admin Service" as AdminService
+participant "Analytics Central\nOrchestration Service" as AnalyticsService
+participant "BIU-Incentive Service" as BIUIncentive
+participant "Postgres DB" as Postgres
+
+== Flow: Get Notifications with Pagination + Filter ==
+
+User -> Frontend: Open "Notifications" Page
+Frontend -> Gateway: POST /api/v1/acos/notifications\n?page=0&size=100&sortBy=updatedDate&sortOrder=desc\nBody: { category, subCategory }\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature, expiration, issuer\npopulate PiramalSecurityContext (userId, token)
+AuthFilter --> Gateway: Authenticated
+Gateway -> AnalyticsService: POST /notifications (paging + filter body)\n(userId from SecurityContext)
+
+AnalyticsService -> Redis: get USER_PROFILE[userId]
+alt cache miss
+  Redis --> AnalyticsService: null
+  AnalyticsService -> AdminService: GET /profile?userId={userId}\nAuthorization: Bearer <token>
+  AdminService --> AnalyticsService: { id, code(empId), firstName, lastName, productMapping }
+  AnalyticsService -> Redis: cache USER_PROFILE[userId]
+else cache hit
+  Redis --> AnalyticsService: cached profile
+end
+note right of AnalyticsService: extract empId (code) from profile
+
+AnalyticsService -> BIUIncentive: POST /biu-incentive/api/notifications/{empId}\n?page=0&size=100&sortBy=updatedDate&sortOrder=desc\nBody: { category, subCategory }
+BIUIncentive -> Postgres: SELECT * FROM get_employee_notifications(empId, page, size, sortBy, sortOrder, category, subCategory)
+note right of Postgres: Paginated query with sorting + filter
+Postgres --> BIUIncentive: paginatedNotificationRows
+BIUIncentive --> AnalyticsService: ApiResponse<NotificationListResponse>\n{ metaData{...,category,subCategory},\nemployee..., notifications:[{notificationId,title,\ndescription,status,category,subCategory,createdTimestamp}] }
+note right of AnalyticsService: validate (null/empty) + wrap in ApiResponse
+AnalyticsService --> Gateway: 200 OK { "data": { metaData, employee..., notifications:[...] } }
+Gateway --> Frontend: 200 OK payload
+Frontend --> User: Display Paginated Notifications List
+
+@enduml
+
+
+
+Frontend sends POST /api/v1/acos/notifications?page=0&size=100&sortBy=updatedDate&sortOrder=desc with body { "category": "AMC", "subCategory": "TAKEUP_RATE" } (both optional) and JWT to API Gateway.
+
+API Gateway forwards to Auth Filter.
+
+Auth Filter validates JWT and populates PiramalSecurityContext (userId + access token).
+
+Analytics Central Orchestration Service (ACOS) controller reads pagination params + optional filter body, and extracts userId from SecurityContext.
+
+ACOS calls getUserProfile() → checks Redis USER_PROFILE cache (keyed by userId).
+
+On cache miss, ACOS calls Admin Service: GET /profile?userId={userId} with Authorization: Bearer <token>.
+
+Admin Service returns the profile: { id, code (empId), firstName, lastName, productMapping }.
+
+ACOS caches the profile in Redis and extracts empId (code).
+
+ACOS calls BIU-Incentive: POST /biu-incentive/api/notifications/{empId}?page=0&size=100&sortBy=updatedDate&sortOrder=desc with body { category, subCategory }.
+
+BIU-Incentive executes paginated query: SELECT * FROM get_employee_notifications(empId, page, size, sortBy, sortOrder, category, subCategory).
+
+Postgres returns paginated notification rows.
+
+BIU-Incentive maps and returns:
+
+{ "data": { "metaData": { "pageNumber":1,"pageSize":100,"totalRecords":11,"totalPages":1,
+  "hasNextPage":false,"hasPreviousPage":false,"category":"AMC","subCategory":"TAKEUP_RATE" },
+  "employeeEmailId":"...","employeeId":"EMP001","employeeName":"...","employeeJobVertical":"...",
+  "employeeDesignation":"...",
+  "notifications":[{ "notificationId":"...","title":"...","description":"...","status":"UNREAD",
+  "category":"AMC","subCategory":"TAKEUP_RATE","createdTimestamp":"..." }] } }
+
+ACOS validates the response (null/empty check) and wraps it in the ApiResponse envelope.
+
+ACOS returns 200 OK to API Gateway.
+
+API Gateway returns the payload to Frontend.
+
+Frontend renders the paginated notifications dashboard.
+
+2. PUT Mark Notification as Read API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title "Update Notification Status" System - API Flow
+
+' Participants
+participant "User" as User
+participant "Frontend (ACW)" as Frontend  
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Admin Service" as AdminService
+participant "Analytics Central\nOrchestration Service" as AnalyticsService
+participant "BIU-Incentive Service" as BIUIncentive
+participant "Postgres DB" as Postgres
+
+== Flow: Update Notification Status ==
+
+User -> Frontend: Change Notification Status\n(e.g., Mark as Read, Archive, etc.)
+Frontend -> Gateway: PUT /api/v1/analytics-central-orchestration-service/notifications\nAuthorization: Bearer <JWT>\nBody: { "status": "READ", "notificationId": 101 }
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature,\nexpiration, issuer
+AuthFilter --> Gateway: Authenticated
+Gateway -> AnalyticsService: PUT /analytics-central-orchestration-service/notifications\n(userId from token)\nBody: { "status": "READ", "notificationId": 101 }
+AnalyticsService -> AdminService: GET /admin-service/profile/{userId}
+AdminService --> AnalyticsService: { userId:…, empId:… }
+note right of AnalyticsService: extract empId from profile
+AnalyticsService -> BIUIncentive: PUT /biu-incentive/api/notifications/{employeeId}\nBody: { "status": "READ", "notificationId": 101 }
+BIUIncentive -> Postgres: UPDATE notifications\nSET status = 'READ'\nWHERE notification_id = 101\nAND employee_id = empId;
+note right of Postgres: Update status to READ,\nARCHIVED, DELETED, etc.
+Postgres --> BIUIncentive: Update successful (1 row affected)
+BIUIncentive --> AnalyticsService: 200 OK
+AnalyticsService --> Gateway: 200 OK
+Gateway --> Frontend: 200 OK
+Frontend --> User: Update notification UI status
+
+@enduml
+
+
+
+
+Frontend sends PUT /api/v1/analytics-central-orchestration-service/notifications with JWT and request body { "status": "READ", "notificationId": 101 } to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service extracts userId from SecurityContext
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns userId and empId
+
+Analytics Central Orchestration Service extracts empId from profile
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: PUT /biu-incentive/api/notifications/{employeeId} with body { "status": "READ", "notificationId": 101 }
+
+BIU-Incentive-Service executes update query: UPDATE notifications SET status = 'READ' WHERE notification_id = 101 AND employee_id = empId
+
+Postgres returns update successful (1 row affected)
+
+BIU-Incentive-Service returns 200 OK to Analytics Central Orchestration Service
+
+Analytics Central Orchestration Service returns 200 OK response to API Gateway
+
+Frontend updates notification UI status
+
+3. POST Details for Notifications API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title "Get Notification Details" System - API Flow
+
+' Participants
+participant "User" as User
+participant "Frontend (ACW)" as Frontend  
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Admin Service" as AdminService
+participant "Analytics Central\nOrchestration Service" as AnalyticsService
+participant "BIU-Incentive Service" as BIUIncentive
+participant "Postgres DB" as Postgres
+
+== Flow: Get Notification Details ==
+
+User -> Frontend: Click on Notification to View Details
+Frontend -> Gateway: GET /api/v1/analytics-central-orchestration-service/notifications/{notificationId}\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature,\nexpiration, issuer
+AuthFilter --> Gateway: Authenticated
+Gateway -> AnalyticsService: GET /analytics-central-orchestration-service/notifications/{notificationId}\n(userId from token)
+AnalyticsService -> AdminService: GET /admin-service/profile/{userId}
+AdminService --> AnalyticsService: { userId:…, empId:…, email:…, name:…, vertical:… }
+note right of AnalyticsService: extract empId and\nemployee details from profile
+AnalyticsService -> BIUIncentive: GET /biu-incentive/api/notifications/{notificationId}/{employeeId}
+BIUIncentive -> Postgres: SELECT * FROM get_notification_details(notificationId, empId);
+note right of Postgres: Fetch detailed data:\n- Employee info\n- Departments\n- Action items\n- Tables data\n- Graphs data
+Postgres --> BIUIncentive: detailedNotificationData
+BIUIncentive --> AnalyticsService: return detailed data\n{ employeeEmailId, employeeId, employeeName,\nemployeeProductVertical, departments:[...],\nactionDetails: {...}, tables:[...], graphs:[...] }
+AnalyticsService -> Postgres: Store/cache notification details
+Postgres --> AnalyticsService: Data stored/confirmed
+AnalyticsService --> Gateway: 200 OK\n{ "data": { employeeEmailId, employeeId,\nemployeeName, employeeProductVertical,\ndepartments:[...], actionDetails: {...},\ntables:[...], graphs:[...] } }
+Gateway --> Frontend: 200 OK payload
+Frontend --> User: Display Detailed Notification\n(with departments, tables, graphs)
+
+@enduml
+
+
+Frontend sends GET /api/v1/analytics-central-orchestration-service/notifications/{notificationId} with JWT to API Gateway
+
+API Gateway forwards to Auth Filter
+
+Auth Filter validates JWT and extracts userId
+
+Analytics Central Orchestration Service extracts userId from SecurityContext
+
+Analytics Central Orchestration Service calls Admin Service: GET /admin-service/profile/{userId}
+
+Admin Service returns complete user profile:
+
+{
+  userId: "123",
+  empId: "EMP001",
+  email: "john@example.com", 
+  name: "John Doe",
+  vertical: "Sales"
+}
+
+Analytics Central Orchestration Service extracts empId from profile
+
+Analytics Central Orchestration Service calls BIU-Incentive-Service: GET /biu-incentive/api/notifications/{notificationId}/{employeeId}
+
+BIU-Incentive-Service executes: SELECT * FROM get_notification_details(notificationId, empId)
+
+Postgres returns detailed notification data including:
+
+Employee information
+
+Departments list
+
+Action details (title, actionables)
+
+Tables data (headers and entries)
+
+Graphs data (series with legends and data points)
+
+BIU-Incentive-Service maps and returns detailed data to Analytics Central Orchestration Service:
+
+{
+  employeeEmailId: "john@example.com",
+  employeeId: "EMP001",
+  employeeName: "John Doe",
+  employeeProductVertical: "Sales", 
+  departments: ["Department A", "Department B"],
+  actionDetails: {
+    title: "Actions Required",
+    actionables: ["Review performance", "Submit feedback"]
+  },
+  tables: [...],
+  graphs: [...]
+}
+
+Analytics Central Orchestration Service maps to DTO payload
+
+Analytics Central Orchestration Service stores/caches processed notification details in Postgres (for caching/audit)
+
+Postgres confirms data storage
+
+Analytics Central Orchestration Service returns 200 OK response to API Gateway
+
+ Frontend renders the detailed notification view with departments, tables, and graphs
+
+
+APP Notification service:
+
+1. POST Registration API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title "Register FCM Token" — API Flow
+
+participant "User" as User
+participant "Frontend (ACW)" as Frontend
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Analytics Central\nOrchestrator Service (ACOS)" as ACOS
+participant "App Notification\nService" as ANS
+participant "Firebase Cloud\nMessaging (FCM)" as Firebase
+participant "MongoDB" as MongoDB
+
+== Flow: Register FCM Token ==
+
+User -> Frontend: App launches / user logs in
+Frontend -> Frontend: Get FCM token from Firebase SDK
+Frontend -> Gateway: POST /api/v1/acos/app-notification/register\nBody: { userId, fcmToken, deviceId, topics }\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature,\nexpiration, issuer
+AuthFilter --> Gateway: Authenticated
+Gateway -> ACOS: POST /app-notification/register\n(userId from token context)
+ACOS -> ACOS: Inject server-side fields:\nfcmAppId (from AWS Param Store)\nappName = ANALYTICS_CENTRAL_APP\nsource = ANALYTICS_CENTRAL_ORCHESTRATOR\nexpiryDate = now + 7 days
+ACOS -> ANS: POST /api/app-notification/v1/register\nBody: { userId, fcmToken, deviceId, topics,\nfcmAppId, appName, source, expiryDate }\nAuthorization: Bearer <JWT> (forwarded)
+ANS -> MongoDB: findByFcmAppIdAndUserIdHashAndDeviceId()
+MongoDB --> ANS: existing RegistrationRecord (or null)
+ANS -> ANS: Determine new/existing topics\nAdd default app topic
+ANS -> Firebase: subscribeToTopic(fcmToken, topics)
+Firebase --> ANS: TopicManagementResponse
+ANS -> MongoDB: save/update RegistrationRecord\n{ userId hash, fcmToken, topics,\nfcmTokenStatus=ACTIVE, expiryDate }
+MongoDB --> ANS: Saved
+ANS --> ACOS: { statusCode: 200, message: "SUCCESSFULLY REGISTERED" }
+ACOS --> Gateway: 200 OK\n{ statusCode: 200, message: "SUCCESSFULLY REGISTERED" }
+Gateway --> Frontend: 200 OK payload
+Frontend --> User: Registration successful\n(push notifications enabled)
+
+@enduml
+
+
+User opens Analytics Central App on device
+
+Frontend gets FCM token from Firebase SDK
+
+Frontend → API Gateway: POST /api/v1/acos/app-notification/register
+Body: { userId, fcmToken, deviceId, topics }
+Header: Authorization: Bearer <JWT>
+
+API Gateway → Auth Filter: validates JWT, extracts userId
+
+Auth Filter → ACOS AppNotificationController: authenticated request
+
+ACOS AppNotificationServiceImpl injects server-side fields:
+
+fcmAppId (from AWS Parameter Store)
+
+appName = ANALYTICS_CENTRAL_APP
+
+source = ANALYTICS_CENTRAL_ORCHESTRATOR
+
+expiryDate = now + 7 days
+
+ACOS → App Notification Service: POST /api/app-notification/v1/register
+(via Feign with Authorization header forwarded)
+
+App Notification Service:
+a. Looks up existing RegistrationRecord in MongoDB
+b. Subscribes FCM token to topics via Firebase Cloud Messaging
+c. Adds default topic (ANALYTICS_CENTRAL_APP default topic)
+d. Saves/updates RegistrationRecord in MongoDB
+
+App Notification Service → ACOS: { statusCode: 200, message: "SUCCESSFULLY REGISTERED" }
+
+ACOS → Frontend: 200 OK { statusCode: 200, message: "SUCCESSFULLY REGISTERED" }
+
+2. Post De-Registration API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title "De-Register FCM Token" — API Flow
+
+participant "User" as User
+participant "Frontend (ACW)" as Frontend
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Analytics Central\nOrchestrator Service (ACOS)" as ACOS
+participant "App Notification\nService" as ANS
+participant "Firebase Cloud\nMessaging (FCM)" as Firebase
+participant "MongoDB" as MongoDB
+
+== Flow: De-Register FCM Token ==
+
+User -> Frontend: User logs out / uninstalls app
+Frontend -> Gateway: POST /api/v1/acos/app-notification/deRegister\nBody: { userId, deviceId }\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+AuthFilter --> Gateway: Authenticated
+Gateway -> ACOS: POST /app-notification/deRegister
+ACOS -> ACOS: Inject server-side fields:\nfcmAppId (from AWS Param Store)\nappName = ANALYTICS_CENTRAL_APP\nsource = ANALYTICS_CENTRAL_ORCHESTRATOR\ndeRegistrationType = TOKEN
+ACOS -> ANS: POST /api/app-notification/v1/deRegister\nBody: { userId, deviceId, fcmAppId,\nappName, source, deRegistrationType=TOKEN }\nAuthorization: Bearer <JWT> (forwarded)
+ANS -> MongoDB: findByFcmAppIdAndUserIdHashAndDeviceId()
+MongoDB --> ANS: RegistrationRecord
+
+alt No record found
+  ANS --> ACOS: { statusCode: 400, message: "No Record Found" }
+  ACOS --> Frontend: 200 OK { statusCode: 400, message: "No Record Found" }
+else Token already INACTIVE
+  ANS --> ACOS: { statusCode: 422, message: "Token is in In-Active state already" }
+  ACOS --> Frontend: 200 OK { statusCode: 422, ... }
+else Token is ACTIVE
+  ANS -> Firebase: unsubscribeFromTopicAsync(fcmToken, allTopics)
+  note right of Firebase: Async — fire and forget
+  Firebase --> ANS: (async)
+  ANS -> MongoDB: update RegistrationRecord\n{ fcmTokenStatus = INACTIVE }
+  MongoDB --> ANS: Updated
+  ANS --> ACOS: { statusCode: 200, message: "SUCCESSFULLY DE-REGISTERED" }
+  ACOS --> Gateway: 200 OK\n{ statusCode: 200, message: "SUCCESSFULLY DE-REGISTERED" }
+  Gateway --> Frontend: 200 OK payload
+  Frontend --> User: De-registration successful\n(push notifications disabled)
+end
+
+@enduml
+
+
+User logs out or uninstalls app
+
+Frontend → API Gateway: POST /api/v1/acos/app-notification/deRegister
+Body: { userId, deviceId }
+Header: Authorization: Bearer <JWT>
+
+API Gateway → Auth Filter: validates JWT
+
+Auth Filter → ACOS AppNotificationController: authenticated request
+
+ACOS AppNotificationServiceImpl injects server-side fields:
+
+fcmAppId (from AWS Parameter Store)
+
+appName = ANALYTICS_CENTRAL_APP
+
+source = ANALYTICS_CENTRAL_ORCHESTRATOR
+
+deRegistrationType = TOKEN
+
+ACOS → App Notification Service: POST /api/app-notification/v1/deRegister
+(via Feign with Authorization header forwarded)
+
+App Notification Service:
+a. Looks up RegistrationRecord in MongoDB by fcmAppId + userId hash + deviceId
+b. If not found → returns 400 "No Record Found"
+c. If token already INACTIVE → returns 422 "Token is in In-Active state already"
+d. Unsubscribes FCM token from all topics via Firebase (async)
+e. Sets FCMTokenStatus = INACTIVE in MongoDB
+
+App Notification Service → ACOS: { statusCode: 200, message: "SUCCESSFULLY DE-REGISTERED" }
+
+ACOS → Frontend: 200 OK { statusCode: 200, message: "SUCCESSFULLY DE-REGISTERED" }
+
+6. GET Notifications Card API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title Get Notification Card - API Flow
+
+participant "User" as User
+participant "Frontend (ACW)" as Frontend
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Redis Cache" as Redis
+participant "Admin Service" as AdminService
+participant "Analytics Central\nOrchestration Service" as AnalyticsService
+participant "BIU-Incentive Service" as BIUIncentive
+participant "Postgres DB" as Postgres
+
+== Flow: Get Notification Card by Category ==
+
+User -> Frontend: Open "Notifications" Landing / Cards
+Frontend -> Gateway: POST /api/v1/acos/notifications/card\nBody: { category }   ' optional, defaults to amc\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature, expiration, issuer\npopulate PiramalSecurityContext (userId, token)
+AuthFilter --> Gateway: Authenticated
+Gateway -> AnalyticsService: POST /notifications/card (category body)\n(userId from SecurityContext)
+
+AnalyticsService -> Redis: get USER_PROFILE[userId]
+alt cache miss
+  Redis --> AnalyticsService: null
+  AnalyticsService -> AdminService: GET /profile?userId={userId}\nAuthorization: Bearer <token>
+  AdminService --> AnalyticsService: { id, code(empId), firstName, lastName, productMapping }
+  AnalyticsService -> Redis: cache USER_PROFILE[userId]
+else cache hit
+  Redis --> AnalyticsService: cached profile
+end
+note right of AnalyticsService: extract empId (code)\ndefault category -> "amc" if null/blank\nbuild filter { category }
+
+AnalyticsService -> BIUIncentive: POST /biu-incentive/api/notifications/card/{empId}\nBody: { category }
+BIUIncentive -> Postgres: SELECT * FROM get_employee_notification_card(empId, category)
+note right of Postgres: Aggregate counts grouped by subCategory
+Postgres --> BIUIncentive: cardAggregateRows
+BIUIncentive --> AnalyticsService: ApiResponse<NotificationCardResponse>\n{ metaData{category}, employee...,\nnotifications:[{subCategory,title,description,count}] }
+note right of AnalyticsService: validate (null/empty) + wrap in ApiResponse
+AnalyticsService --> Gateway: 200 OK { "data": { metaData{category}, employee..., notifications:[...] } }
+Gateway --> Frontend: 200 OK payload
+Frontend --> User: Display Category Notification Cards
+
+@enduml
+
+
+
+Frontend sends POST /api/v1/acos/notifications/card with body { "category": "AMC" } (optional; defaults to amc) and JWT to API Gateway.
+
+API Gateway forwards to Auth Filter.
+
+Auth Filter validates JWT and populates PiramalSecurityContext (userId + access token).
+
+ACOS controller extracts category from the body (null when body absent) and extracts userId from SecurityContext.
+
+ACOS calls getUserProfile() → checks Redis USER_PROFILE cache.
+
+On cache miss, ACOS calls Admin Service: GET /profile?userId={userId} with Bearer token.
+
+Admin Service returns the profile { id, code (empId), firstName, lastName, productMapping }.
+
+ACOS caches profile in Redis; extracts empId; defaults category to amc if null/blank; builds filter { category }.
+
+ACOS calls BIU-Incentive: POST /biu-incentive/api/notifications/card/{empId} with body { category }.
+
+BIU-Incentive executes the aggregate query: SELECT * FROM get_employee_notification_card(empId, category) (counts grouped by sub-category).
+
+Postgres returns aggregated card rows.
+
+BIU-Incentive maps and returns:
+
+{ "data": { "metaData": { "category":"AMC" },
+  "employeeEmailId":"...","employeeId":"EMP001","employeeName":"...","employeeJobVertical":"...",
+  "notifications":[{ "subCategory":"DISBURSEMENT","title":"Disbursement",
+  "description":"Loan Disbursement and DRR tracking","count":"11" }] } }
+
+ACOS validates the response (null/empty check) and wraps it in the ApiResponse envelope.
+
+ACOS returns 200 OK to API Gateway.
+
+API Gateway returns the payload to Frontend.
+
+Frontend renders the category cards.
+
+
+
+6. POST Notification Data Read API
+
+Sequence Flow:
+
+ 
+
+@startuml
+title AMC Data Read - API Flow
+
+participant "User" as User
+participant "Frontend (ACW)" as Frontend
+participant "API Gateway" as Gateway
+participant "Auth Filter" as AuthFilter
+participant "Redis Cache" as Redis
+participant "Admin Service" as AdminService
+participant "Analytics Central\nOrchestration Service" as AnalyticsService
+participant "BIU-Incentive Service" as BIUIncentive
+participant "Postgres DB" as Postgres
+
+== Flow: Get 'How to Read' Help Content for a KPI ==
+
+User -> Frontend: Open "How to Read" for a KPI
+Frontend -> Gateway: POST /api/v1/acos/notifications/amcDataRead\nBody: { kpi }\nAuthorization: Bearer <JWT>
+Gateway -> AuthFilter: Incoming Request
+AuthFilter -> AuthFilter: validateToken()
+note right of AuthFilter: Verify signature, expiry, issuer\npopulate PiramalSecurityContext (userId, token)
+AuthFilter --> Gateway: Authenticated
+Gateway -> AnalyticsService: POST /notifications/amcDataRead (body)
+
+AnalyticsService -> AnalyticsService: @Valid: kpi must not be blank
+note right of AnalyticsService: blank -> 400 (no downstream call)
+
+AnalyticsService -> Redis: get USER_PROFILE_V2[userId]
+alt cache miss
+  Redis --> AnalyticsService: null
+  AnalyticsService -> AdminService: GET /profile?userId={userId}\nAuthorization: Bearer <token>
+  AdminService --> AnalyticsService: { id, code, firstName, lastName,\ndesignation, email, productMapping }
+  AnalyticsService -> Redis: cache USER_PROFILE_V2[userId]
+else cache hit
+  Redis --> AnalyticsService: cached profile
+end
+note right of AnalyticsService: code null -> AC-EMP-404\nemployee block sourced from profile (our side)
+
+AnalyticsService -> BIUIncentive: POST /notifications/details/amcDataRead\nBody: { kpi }\nHeaders: Authorization, X-Service-Code\n(@Retry x3 + @CircuitBreaker)
+BIUIncentive -> Postgres: SELECT title, description\nFROM amc_data_read WHERE kpi = ?
+alt KPI found
+  Postgres --> BIUIncentive: { title, description }
+  BIUIncentive --> AnalyticsService: ApiResponse { data: { title, description } }
+else KPI not in DB
+  BIUIncentive --> AnalyticsService: error envelope
+  note right of AnalyticsService: surfaced as AC-NOTIF-502
+end
+note right of AnalyticsService: assemble: employee block (profile)\n+ kpi (echoed) + title/description (BIU)
+AnalyticsService --> Gateway: 200 OK { data: { employee..., kpi, title, description } }
+Gateway --> Frontend: 200 OK payload
+Frontend --> User: Render "How to Read" panel
+
+@enduml
+
+
+
+API Gateway forwards to Auth Filter.
+
+Auth Filter validates the JWT and populates PiramalSecurityContext (userId + access token).
+
+ACOS controller receives the request; @Valid enforces kpi is non-blank → 400 otherwise, before any downstream call.
+
+ACOS calls getUserProfile() → checks Redis USER_PROFILE_V2 cache (keyed by userId).
+
+On cache miss, ACOS calls Admin Service GET /profile?userId={userId} with the bearer token.
+
+Admin Service returns { id, code, firstName, lastName, designation, email, productMapping }; ACOS caches it. If code is null → AC-EMP-404.
+
+ACOS calls BIU: POST /notifications/details/amcDataRead with body { "kpi": "CONVERSION_RATE" } (no empCode; auth headers forwarded by the Feign interceptor).
+
+Wrapped in @Retry(3) + @CircuitBreaker.
+
+BIU looks up the KPI help content: SELECT title, description FROM amc_data_read WHERE kpi = ?. Unknown KPI → BIU returns an error.
+
+Postgres returns the help row.
+
+BIU returns { "data": { "title": "How to Read", "description": "HL:...;MSME:..." } }.
+
+ACOS null-checks the envelope (AC-NOTIF-502 if null/empty), then assembles the final response: employee block from the profile, kpi echoed from the request, title/description from BIU.
+
+ACOS returns 200 OK to the Gateway → Frontend renders the "How to Read" panel.
+
+
+
+1. GET All Notifications API
+
+
+
+HttpMethod: GET
+Endpoint:
+
+{host}/api/v1/acos/notifications?page=0&size=100&sortBy=updatedDate&sortOrder=desc
+Header: Authorization Bearer {{Token}}
+
+Response Body:
+
+{ 
+  "data": {
+    "metaData": {
+        "pageNumber": "Double",
+        "pageSize": "Double",
+        "totalRecords": "Double",
+        "totalPages": "Double",
+        "hasNextPage": "Boolean",
+        "hasPreviousPage": "Boolean"
+      },
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeJobVertical": "String",
+    "employeeDesignation": "String",
+    "notifications": [
+      {
+        "notificationId": "Integer",
+        "title": "String",
+        "description":"String",
+        "status": ENUM
+      }
+    ]
+  }
+}
+
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+2. PUT Mark Notification as Read API
+
+
+
+HttpMethod: PUT
+Endpoint:
+
+{host}/api/v1/acos/notifications
+Header: Authorization Bearer {{Token}}
+
+Request Body:
+
+{ 
+    "status": ENUM
+    "notificationId": "Integer"
+}
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+3. GET Details for Notifications API
+
+
+
+HttpMethod: Get
+Endpoint:
+
+{host}/api/v1/acos/notifications/{notificationId} 
+Header: Authorization Bearer {{Token}}
+
+Response Body:
+
+{
+    "data": {
+        "employeeEmailId": "String",
+        "employeeId": "String",
+        "employeeName": "String",
+        "employeeProductVertical": "String",
+        "actionDetails": {
+            "title": "String",
+            "actionables": [
+                "String"
+            ]
+        },
+        "dataVisuals": [
+            {
+                "department":ENUM, // HL,MSME,MFI
+                "tables": [
+                    {
+                        "tablename": "string",
+                        "headers": [
+                            {
+                                "headerLabel": "String", // this should go on screen
+                                "headerType": "String", // String, Integer, Double
+                                "headerName": "geo" // this for entries
+                            },
+                            {
+                                "headerLabel": "String",
+                                "headerType": "String", // String, Integer, Double
+                                "headerName": "takeUpRate"
+                            }
+                        ],
+                        "entries": [
+                            {
+                                "values": {
+                                    "geo": "String",
+                                    "takeUpRate": "Double"
+                                }
+                            }
+                        ]
+                    }
+                ],
+                "graphs": [
+                    {
+                        "graphType": "String",
+                        "title": "String",
+                        "xLabel": "date",
+                        "yLabel": "value",
+                        "series": [
+                            {
+                                "legend": "String",
+                                "color": "String",
+                                "data": [
+                                    {
+                                        "date": "String",
+                                        "value": "String"
+                                    }
+                                ]
+                            },
+                            {
+                                "legend": "String",
+                                "color": "String",
+                                "data": [
+                                    {
+                                        "date": "String",
+                                        "value": "String"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+
+APP PUSH NOTIFICATION
+
+1. Registeration  API
+
+
+
+Endpoint:
+
+HTTP Method	POST
+ACOS Endpoint	{host}/api/v1/acos/app-notification/register
+Header	Authorization: Bearer {{Token}}
+Content-Type	application/json
+
+Request Body:
+
+{
+  "userId": "String",
+  "fcmToken": "String",
+  "deviceId": "String",
+  "topics": ["String"],
+  "fcmAppId": "String (from AWS Parameter Store)",
+  "appName": "ANALYTICS_CENTRAL_APP",
+  "source": "ANALYTICS_CENTRAL_ORCHESTRATOR",
+  "expiryDate": "LocalDateTime (now + 7 days)"
+}
+
+
+Reponse Body:
+
+{
+  "statusCode": 200,
+  "message": "SUCCESSFULLY REGISTERED"
+}
+
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+
+
+
+1. De-registeration  API
+
+
+
+Endpoint:
+
+HTTP Method	POST
+ACOS Endpoint	{host}/api/v1/acos/app-notification/deRegister
+Header	Authorization: Bearer {{Token}}
+Content-Type	application/json
+
+Request Body:
+
+{
+  "userId": "String",
+  "deviceId": "String"
+}
+
+
+Reponse Body:
+
+{
+  "statusCode": 200,
+  "message": "SUCCESSFULLY REGISTERED"
+}
+
+
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+AMC Cards Api:
+
+6. GET Notifications Card Api
+
+
+
+HttpMethod: GET
+Endpoint:
+
+{host}/api/v1/acos/notifications/card?category=amc
+Header: Authorization Bearer {{Token}}
+
+Response Body:
+
+{ 
+  "data": {
+    "metaData": {
+        "category": "String",
+      },
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeJobVertical": "String",
+    "employeeDesignation": "String",
+    "notifications": [
+      {
+        "subCategory": "String",
+        "title": "String",
+        "description":"String",
+        "count":"String"
+      }
+    ]
+  }
+}
+
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+AMC Feedback notification Api:
+
+6. POST Data Read Notification Api
+
+
+
+HttpMethod: POST
+Endpoint:
+
+{host}/api/v1/acos/notifications/amcDataRead
+Header: Authorization Bearer {{Token}}
+Header: Content-Type application/json
+
+Request Body:
+
+
+{
+  "kpi": "String"          // required, non-blank; validated against BIU's DB
+}
+
+
+
+Response Body:
+
+{
+  "data": {
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeJobVertical": "String",
+    "employeeDesignation": "String",
+    "kpi": "String",
+    "title": "String",
+    "description": "String"
+  }
+}
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+___________________________________________________________________________________________________
+
+
+NEW NOTIFICATION SCHEMA:
+
+
+7. GET All Notifications API
+
+
+
+HttpMethod: GET
+Endpoint:
+
+{host}/api/v2/acos/notifications?page=0&size=100&sortBy=updatedDate&sortOrder=desc
+Header: Authorization Bearer {{Token}}
+
+Response Body:
+
+{ 
+  "data": {
+    "metaData": {
+        "pageNumber": "Double",
+        "pageSize": "Double",
+        "totalRecords": "Double",
+        "totalPages": "Double",
+        "hasNextPage": "Boolean",
+        "hasPreviousPage": "Boolean"
+      },
+    "employeeEmailId": "String",
+    "employeeId": "String",
+    "employeeName": "String",
+    "employeeJobVertical": "String",
+    "employeeDesignation": "String",
+    "notifications": [
+      {
+        "notificationId": "Integer",
+        "title": "String",
+        "description":"String",
+        "status": ENUM,
+        "category": "String",
+        "subCategory": "String",
+        "deepLinkPath":"String",
+        "createdTimestamp": "2026-11-06T06:33:06.518"
+      }
+    ]
+  }
+}
+
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+8. PUT Mark Notification as Read API
+
+
+
+HttpMethod: PUT
+Endpoint:
+
+{host}/api/v2/acos/notifications
+Header: Authorization Bearer {{Token}}
+
+Request Body:
+
+{ 
+    "status": ENUM,
+    "pushNotificationFlag": "String"
+    "notificationId": "Integer"
+}
+
+In case of error response:
+
+{
+  "errors": [
+    {
+      "errorCode": "string",
+      "message": "string",
+      "timestamp": "2025-06-26T04:54:43.379Z",
+      "path": "string"
+    }
+  ]
+}
+
+
+
+
+ 
+
+ 
+
+ 
